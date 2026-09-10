@@ -11,12 +11,35 @@
 #include "esp_task_wdt.h"
 #include "linux/videodev2.h"
 #include "driver/jpeg_encode.h"
+#include "ov02c10.h"
 
 #include <fcntl.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <string.h>
 #include <unistd.h>
+#include <stdio.h>
+
+// ---------------------------------------------------------------------------
+// Keep the locally provided OV02C10 sensor driver linked in.
+//
+// ov02c10_sensor.c registers itself with esp_cam_sensor through
+// ESP_CAM_SENSOR_DETECT_FN(), which works by dropping a descriptor into the
+// .esp_cam_sensor_detect_fn linker section. Nothing ever calls
+// ov02c10_detect() directly, so the linker garbage-collects the whole object
+// file and the sensor is never auto-detected (the detect array ends up empty).
+//
+// The upstream esp_cam_sensor component solves this in its CMakeLists.txt with
+//     target_link_libraries(${COMPONENT_LIB} INTERFACE "-u <sensor>_detect")
+// ESPHome generates its own CMakeLists.txt for the project (it globs every
+// .c/.cpp file into a single component) and does not copy component-level
+// build files into the build tree, so that flag never reaches the linker.
+//
+// Referencing ov02c10_detect() from reachable code creates the missing symbol
+// reference and forces the object file (and its detect descriptor) to be kept.
+// The pointer is volatile so the store cannot be optimised away.
+// ---------------------------------------------------------------------------
+static volatile const void *ov02c10_driver_keep_alive = nullptr;  // NOLINT
 
 namespace esphome {
 namespace p4_csi_camera {
@@ -75,6 +98,12 @@ void P4CSICamera::setup() {
   ESP_LOGI(TAG, "  Data lanes: %d", this->data_lanes_);
   ESP_LOGI(TAG, "  Max update interval: %d ms", this->max_update_interval_);
 
+  // Force the OV02C10 sensor driver to be linked in (see comment near the top
+  // of this file). Without a real reference the linker drops ov02c10_sensor.c
+  // and esp_cam_sensor auto-detection finds no sensors.
+  ov02c10_driver_keep_alive = reinterpret_cast<const void *>(&ov02c10_detect);
+  ESP_LOGD(TAG, "OV02C10 detect fn @ %p", ov02c10_driver_keep_alive);
+
   // Step 1: Initialize the video subsystem (handles CSI + ISP + sensor detection)
   esp_video_init_csi_config_t csi_config = {};
   csi_config.sccb_config.init_sccb = true;  // Let esp_video manage sensor I2C
@@ -96,21 +125,51 @@ void P4CSICamera::setup() {
   }
   ESP_LOGI(TAG, "esp_video initialized successfully");
 
-  // Try multiple device paths
-  const char *dev_paths[] = {"/dev/video0", "/dev/video1", "/dev/video2", "/dev/video10", "/dev/video20"};
-  for (int i = 0; i < 5; i++) {
-    int fd = open(dev_paths[i], O_RDONLY | O_NONBLOCK, 0);
-    if (fd >= 0) {
-      ESP_LOGI(TAG, "Found video device at %s (fd=%d)", dev_paths[i], fd);
+  // Probe /dev/videoN for a real V4L2 capture device.
+  //
+  // NOTE: opendir("/dev") does NOT work on ESP-IDF — the VFS has no enumerable
+  // /dev directory, only individually registered device nodes. So we must probe
+  // known names. esp_video registers several nodes (MIPI-CSI, ISP, ISP pipeline
+  // controller, ...) and the capture node index is NOT stable, so we scan a
+  // range and validate each candidate with VIDIOC_QUERYCAP.
+  {
+    char path[32];
+    for (int i = 0; i < 32 && this->video_fd_ < 0; i++) {
+      snprintf(path, sizeof(path), "/dev/video%d", i);
+
+      int fd = open(path, O_RDWR | O_NONBLOCK, 0);
+      if (fd < 0) {
+        ESP_LOGD(TAG, "  %s: open failed (errno=%d)", path, errno);
+        continue;
+      }
+
+      struct v4l2_capability cap = {};
+      if (ioctl(fd, VIDIOC_QUERYCAP, &cap) != 0) {
+        ESP_LOGD(TAG, "  %s: VIDIOC_QUERYCAP failed (errno=%d)", path, errno);
+        close(fd);
+        continue;
+      }
+
+      ESP_LOGI(TAG, "  %s: driver='%s' card='%s' caps=0x%08x",
+               path, cap.driver, cap.card, cap.capabilities);
+
+      if (!(cap.capabilities & V4L2_CAP_VIDEO_CAPTURE)) {
+        ESP_LOGD(TAG, "  %s: not a capture device, skipping", path);
+        close(fd);
+        continue;
+      }
+
+      if (!(cap.capabilities & V4L2_CAP_STREAMING)) {
+        ESP_LOGW(TAG, "  %s: capture device without V4L2_CAP_STREAMING", path);
+      }
+
+      ESP_LOGI(TAG, "Selected capture device %s (fd=%d)", path, fd);
       this->video_fd_ = fd;
-      break;
-    } else {
-      ESP_LOGD(TAG, "  %s: not found (errno=%d)", dev_paths[i], errno);
     }
   }
 
   if (this->video_fd_ < 0) {
-    ESP_LOGE(TAG, "No video device found at any path");
+    ESP_LOGE(TAG, "No V4L2 capture device found under /dev/video*");
     this->mark_failed();
     return;
   }
@@ -119,7 +178,7 @@ void P4CSICamera::setup() {
   struct v4l2_format fmt = {};
   fmt.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
   if (ioctl(this->video_fd_, VIDIOC_G_FMT, &fmt) != 0) {
-    ESP_LOGE(TAG, "VIDIOC_G_FMT failed");
+    ESP_LOGE(TAG, "VIDIOC_G_FMT failed: errno=%d", errno);
     this->mark_failed();
     return;
   }
