@@ -24,6 +24,11 @@ CONF_I2C_ID = "i2c_id"
 CONF_JPEG_QUALITY = "jpeg_quality"
 CONF_VERTICAL_FLIP = "vertical_flip"
 CONF_HORIZONTAL_FLIP = "horizontal_flip"
+CONF_GAMMA = "gamma"
+CONF_ISP_BRIGHTNESS = "isp_brightness"
+CONF_SW_GAMMA = "sw_gamma"
+CONF_SW_GAIN = "sw_gain"
+CONF_SW_BLACK = "sw_black"
 
 p4_csi_camera_ns = cg.esphome_ns.namespace("p4_csi_camera")
 P4CSICamera = p4_csi_camera_ns.class_(
@@ -55,6 +60,20 @@ CONFIG_SCHEMA = (
             cv.Optional(CONF_JPEG_QUALITY, default=40): cv.int_range(min=10, max=100),
             cv.Optional(CONF_VERTICAL_FLIP, default=False): cv.boolean,
             cv.Optional(CONF_HORIZONTAL_FLIP, default=False): cv.boolean,
+            cv.Optional(CONF_GAMMA, default=0.7): cv.All(
+                cv.float_range(min=0.1, max=2.5)
+            ),
+            cv.Optional(CONF_ISP_BRIGHTNESS, default=0): cv.int_range(min=-16, max=16),
+            # Software tone mapping (the ISP runs untuned in this build).
+            # sw_gamma < 1 lifts midtones; sw_gain scales the whole range;
+            # sw_black adds a flat lift. This is the primary brightness control.
+            cv.Optional(CONF_SW_GAMMA, default=0.55): cv.All(
+                cv.float_range(min=0.1, max=2.5)
+            ),
+            cv.Optional(CONF_SW_GAIN, default=1.0): cv.All(
+                cv.float_range(min=0.1, max=8.0)
+            ),
+            cv.Optional(CONF_SW_BLACK, default=0): cv.int_range(min=0, max=128),
         }
     )
     .extend(cv.COMPONENT_SCHEMA)
@@ -83,6 +102,11 @@ async def to_code(config):
     cg.add(var.set_jpeg_quality(config[CONF_JPEG_QUALITY]))
     cg.add(var.set_vertical_flip(config[CONF_VERTICAL_FLIP]))
     cg.add(var.set_horizontal_flip(config[CONF_HORIZONTAL_FLIP]))
+    cg.add(var.set_gamma(config[CONF_GAMMA]))
+    cg.add(var.set_isp_brightness(config[CONF_ISP_BRIGHTNESS]))
+    cg.add(var.set_sw_gamma(config[CONF_SW_GAMMA]))
+    cg.add(var.set_sw_gain(config[CONF_SW_GAIN]))
+    cg.add(var.set_sw_black(config[CONF_SW_BLACK]))
 
     cg.add_define("USE_P4_CSI_CAMERA")
 

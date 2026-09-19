@@ -69,6 +69,29 @@ class P4CSICamera : public camera::Camera {
   void set_vertical_flip(bool flip) { this->vertical_flip_ = flip; }
   void set_horizontal_flip(bool flip) { this->horizontal_flip_ = flip; }
 
+  // ISP gamma curve exponent. Lower = brighter/less contrasty.
+  // 1.0 disables the correction (raw linear response).
+  void set_gamma(float gamma) { this->isp_gamma_ = gamma; }
+  // ISP colour-module brightness. 0 is neutral; positive brightens.
+  void set_isp_brightness(int brightness) { this->isp_brightness_ = brightness; }
+
+  // Software tone mapping applied to every frame (see p4_csi_camera.cpp).
+  // The ISP runs untuned in this build, so tone correction is done in software
+  // where it is deterministic. sw_gamma < 1.0 lifts the midtones; 1.0 is a
+  // straight line. sw_gain scales the whole range, sw_black adds a flat lift.
+  void set_sw_gamma(float gamma) {
+    this->sw_gamma_ = gamma;
+    this->lut_ready_ = false;
+  }
+  void set_sw_gain(float gain) {
+    this->sw_gain_ = gain;
+    this->lut_ready_ = false;
+  }
+  void set_sw_black(int black) {
+    this->sw_black_ = black;
+    this->lut_ready_ = false;
+  }
+
   // Runtime setters (apply immediately via V4L2 if initialized)
   void set_jpeg_quality_runtime(uint8_t quality);
   void set_vertical_flip_runtime(bool flip);
@@ -109,6 +132,29 @@ class P4CSICamera : public camera::Camera {
   size_t frame_buf_size_{0};
   uint16_t frame_width_{0};
   uint16_t frame_height_{0};
+
+  // ISP (separate V4L2 M2M node). The esp_ipa tuning pipeline is not initialised
+  // in this build because no IPA JSON config is registered, so the ISP runs with
+  // no gamma curve. We apply one ourselves to lift the linear response.
+  int isp_fd_{-1};
+  float isp_gamma_{0.45f};
+  bool isp_brightness_set_{false};
+  int isp_brightness_{30};
+
+  void apply_isp_gamma_();
+  void apply_isp_brightness_();
+
+  // Software tone mapping. A 256-entry LUT is built whenever a parameter
+  // changes and applied per pixel in loop(). Deterministic, unlike the ISP.
+  float sw_gamma_{0.55f};
+  float sw_gain_{1.0f};
+  int sw_black_{0};
+  uint8_t lut_[256]{};
+  bool lut_ready_{false};
+  uint32_t frame_count_{0};
+
+  void build_lut_();
+  inline uint8_t apply_lut_(uint8_t value) const { return this->lut_[value]; }
 
   // JPEG encoder
   jpeg_encoder_handle_t jpeg_handle_{nullptr};

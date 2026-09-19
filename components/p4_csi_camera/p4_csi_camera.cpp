@@ -13,12 +13,16 @@
 #include "driver/jpeg_encode.h"
 #include "ov02c10.h"
 
+// ISP control IDs / structs (V4L2_CID_USER_ESP_ISP_*, esp_video_isp_gamma_t, ...)
+#include "esp_video_isp_ioctl.h"
+
 #include <fcntl.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <string.h>
 #include <unistd.h>
 #include <stdio.h>
+#include <math.h>
 
 // ---------------------------------------------------------------------------
 // Keep the locally provided OV02C10 sensor driver linked in.
@@ -93,6 +97,126 @@ void P4CSICameraImageReader::return_image() {
 
 P4CSICamera::P4CSICamera() { global_p4_csi_camera = this; }
 
+// ===========================================================================
+// ISP (M2M) node helpers
+//
+// esp_video registers the ISP as a separate memory-to-memory V4L2 device
+// (/dev/video20 in practice, driver='ISP'). esp_ipa is responsible for driving
+// the ISP's gamma / AWB / AGC from a per-sensor JSON tuning file, but this
+// build has no IPA JSON registered, so esp_ipa_pipeline_get_config() returns
+// NULL and esp_video_init() skips esp_video_isp_pipeline_init() entirely.
+//
+// Result: the ISP runs with its default (essentially linear) response, which
+// makes the image look extremely dark. We set a gamma curve on the ISP node
+// directly. The M2M node is never opened for capture, so opening it here does
+// not disturb the capture stream.
+// ===========================================================================
+
+void P4CSICamera::apply_isp_gamma_() {
+  if (this->isp_fd_ < 0) {
+    return;
+  }
+
+  esp_video_isp_gamma_t gamma = {};
+  const double exponent = (double) this->isp_gamma_;
+
+  if (exponent > 0.0 && exponent < 10.0 && exponent != 1.0) {
+    // esp_isp_gamma_configure() (IDF >= 5.5, isp_gamma.c) validates the X
+    // points and rejects the whole curve unless ALL of the following hold:
+    //   - X is strictly increasing,
+    //   - every X delta is a power of two,
+    //   - the LAST point is exactly 255.
+    // Espressif's own sample table (v4l2_cmd_gamma.c: x = i * 16) fails this
+    // (pt[0].x == 0 and pt[15].x == 240), which is what produced
+    // "ISP_GAMMA: invalid argument: pts->pt[0].x" and EINVAL. The table below
+    // is dense near black, where gamma matters most, and satisfies all three
+    // rules: deltas 1,1,1,4,8,16,32,64,1,1,2,4,8,16,32,64 sum to 255.
+    static const uint8_t GAMMA_X[ISP_GAMMA_CURVE_POINTS_NUM] = {
+        1, 2, 3, 7, 15, 31, 63, 127, 128, 129, 131, 135, 143, 159, 191, 255};
+
+    for (int i = 0; i < ISP_GAMMA_CURVE_POINTS_NUM; i++) {
+      const int x = GAMMA_X[i];
+      // y = (x/255)^gamma * 255. No normalisation gain: full scale maps to
+      // full scale by construction, so bright areas are not clipped.
+      const double y = pow((double) x / UINT8_MAX, exponent) * UINT8_MAX + 0.5;
+
+      gamma.points[i].x = (uint8_t) x;
+      gamma.points[i].y = (uint8_t) (y > UINT8_MAX ? UINT8_MAX : y);
+    }
+    gamma.enable = true;
+  } else {
+    // No usable exponent -> leave the hardware curve untouched. Do not send a
+    // control at all: enable=false would stop a curve that was never started.
+    ESP_LOGI(TAG, "ISP gamma disabled (exponent %.2f)", exponent);
+    return;
+  }
+
+  struct v4l2_ext_controls controls = {};
+  struct v4l2_ext_control control[1] = {};
+  controls.ctrl_class = V4L2_CID_USER_CLASS;
+  controls.count = 1;
+  controls.controls = control;
+  control[0].id = V4L2_CID_USER_ESP_ISP_GAMMA;
+  control[0].p_u8 = (uint8_t *) &gamma;
+
+  if (ioctl(this->isp_fd_, VIDIOC_S_EXT_CTRLS, &controls) != 0) {
+    ESP_LOGW(TAG, "Failed to set ISP gamma (errno=%d)", errno);
+    return;
+  }
+
+  if (gamma.enable) {
+    ESP_LOGI(TAG, "ISP gamma applied (exponent %.2f)", exponent);
+  } else {
+    ESP_LOGI(TAG, "ISP gamma left at default (exponent %.2f)", exponent);
+  }
+}
+
+void P4CSICamera::apply_isp_brightness_() {
+  if (this->isp_fd_ < 0) {
+    return;
+  }
+
+  struct v4l2_ext_controls controls = {};
+  struct v4l2_ext_control control[1] = {};
+  controls.ctrl_class = V4L2_CID_USER_CLASS;
+  controls.count = 1;
+  controls.controls = control;
+  control[0].id = V4L2_CID_BRIGHTNESS;
+  control[0].value = this->isp_brightness_;
+
+  if (ioctl(this->isp_fd_, VIDIOC_S_EXT_CTRLS, &controls) != 0) {
+    ESP_LOGW(TAG, "Failed to set ISP brightness (errno=%d)", errno);
+    return;
+  }
+
+  this->isp_brightness_set_ = true;
+  ESP_LOGI(TAG, "ISP brightness set to %d", this->isp_brightness_);
+}
+
+// Build the 256-entry software tone-mapping LUT:
+//   out = clamp(((in/255)^gamma) * gain * 255 + black)
+// With gamma < 1 this lifts midtones, which is what a dark image needs. A
+// straight-line LUT (gamma == 1, gain == 1, black == 0) is an identity map.
+void P4CSICamera::build_lut_() {
+  for (int i = 0; i < 256; i++) {
+    double v = pow((double) i / 255.0, (double) this->sw_gamma_) * (double) this->sw_gain_ * 255.0;
+    v += (double) this->sw_black_;
+
+    if (v < 0.0) {
+      v = 0.0;
+    } else if (v > 255.0) {
+      v = 255.0;
+    }
+    this->lut_[i] = (uint8_t) (v + 0.5);
+  }
+
+  this->lut_ready_ = true;
+  ESP_LOGI(TAG, "Software tone curve: gamma=%.2f gain=%.2f black=%d "
+                "(LUT 0->%u, 64->%u, 128->%u, 192->%u, 255->%u)",
+           this->sw_gamma_, this->sw_gain_, this->sw_black_,
+           this->lut_[0], this->lut_[64], this->lut_[128], this->lut_[192], this->lut_[255]);
+}
+
 void P4CSICamera::setup() {
   ESP_LOGI(TAG, "Setting up ESP32-P4 CSI Camera (OV02C10) via esp_video...");
   ESP_LOGI(TAG, "  Data lanes: %d", this->data_lanes_);
@@ -134,7 +258,14 @@ void P4CSICamera::setup() {
   // range and validate each candidate with VIDIOC_QUERYCAP.
   {
     char path[32];
-    for (int i = 0; i < 32 && this->video_fd_ < 0; i++) {
+    for (int i = 0; i < 32; i++) {
+      // Keep scanning until BOTH the capture node and the ISP control node are
+      // found. The ISP node index is higher than the capture node's, so we must
+      // not stop as soon as the capture device is picked up.
+      if (this->video_fd_ >= 0 && this->isp_fd_ >= 0) {
+        break;
+      }
+
       snprintf(path, sizeof(path), "/dev/video%d", i);
 
       int fd = open(path, O_RDWR | O_NONBLOCK, 0);
@@ -152,6 +283,17 @@ void P4CSICamera::setup() {
 
       ESP_LOGI(TAG, "  %s: driver='%s' card='%s' caps=0x%08x",
                path, cap.driver, cap.card, cap.capabilities);
+
+      // Remember the ISP meta node so we can drive its gamma and brightness
+      // controls. Its caps are META_CAPTURE|EXT_PIX_FORMAT|STREAMING (see
+      // esp_video_isp_device.c), NOT VIDEO_CAPTURE and NOT VIDEO_M2M_MPLANE.
+      // It is not an image capture device, so keep scanning afterwards.
+      if (this->isp_fd_ < 0 && (cap.capabilities & V4L2_CAP_META_CAPTURE) &&
+          strcmp((const char *) cap.driver, "ISP") == 0) {
+        ESP_LOGI(TAG, "  %s: using as ISP control node (fd=%d)", path, fd);
+        this->isp_fd_ = fd;
+        continue;
+      }
 
       if (!(cap.capabilities & V4L2_CAP_VIDEO_CAPTURE)) {
         ESP_LOGD(TAG, "  %s: not a capture device, skipping", path);
@@ -188,10 +330,10 @@ void P4CSICamera::setup() {
 
   // Log the pixel format as a FourCC string for readability
   char fourcc[5] = {};
-  fourcc[0] = (fmt.fmt.pix.pixelformat >> 0) & 0xFF;
-  fourcc[1] = (fmt.fmt.pix.pixelformat >> 8) & 0xFF;
-  fourcc[2] = (fmt.fmt.pix.pixelformat >> 16) & 0xFF;
-  fourcc[3] = (fmt.fmt.pix.pixelformat >> 24) & 0xFF;
+  fourcc[0] = (char) ((fmt.fmt.pix.pixelformat >> 0) & 0xFF);
+  fourcc[1] = (char) ((fmt.fmt.pix.pixelformat >> 8) & 0xFF);
+  fourcc[2] = (char) ((fmt.fmt.pix.pixelformat >> 16) & 0xFF);
+  fourcc[3] = (char) ((fmt.fmt.pix.pixelformat >> 24) & 0xFF);
   ESP_LOGI(TAG, "Default pixfmt FourCC: '%s'", fourcc);
 
   // Request RGB565 output format
@@ -202,10 +344,10 @@ void P4CSICamera::setup() {
 
   // Re-read format to see what we actually got
   if (ioctl(this->video_fd_, VIDIOC_G_FMT, &fmt) == 0) {
-    fourcc[0] = (fmt.fmt.pix.pixelformat >> 0) & 0xFF;
-    fourcc[1] = (fmt.fmt.pix.pixelformat >> 8) & 0xFF;
-    fourcc[2] = (fmt.fmt.pix.pixelformat >> 16) & 0xFF;
-    fourcc[3] = (fmt.fmt.pix.pixelformat >> 24) & 0xFF;
+    fourcc[0] = (char) ((fmt.fmt.pix.pixelformat >> 0) & 0xFF);
+    fourcc[1] = (char) ((fmt.fmt.pix.pixelformat >> 8) & 0xFF);
+    fourcc[2] = (char) ((fmt.fmt.pix.pixelformat >> 16) & 0xFF);
+    fourcc[3] = (char) ((fmt.fmt.pix.pixelformat >> 24) & 0xFF);
     ESP_LOGI(TAG, "Actual format after S_FMT: %dx%d, pixfmt='%s' (0x%08x)",
              fmt.fmt.pix.width, fmt.fmt.pix.height, fourcc, fmt.fmt.pix.pixelformat);
   }
@@ -266,6 +408,14 @@ void P4CSICamera::setup() {
     return;
   }
   ESP_LOGI(TAG, "Video streaming started!");
+
+  // Apply ISP-level tone/colour controls.
+  //
+  // This must happen AFTER the capture stream starts: esp_video initialises the
+  // ISP hardware (including loading its default gamma table) when the MIPI-CSI
+  // device is brought up. Setting gamma before that point would be overwritten.
+  this->apply_isp_gamma_();
+  this->apply_isp_brightness_();
 
   // Note: Flip/mirror is applied in software during the loop() frame processing.
   // V4L2_CID_VFLIP/HFLIP are not supported by this sensor driver.
@@ -331,33 +481,76 @@ void P4CSICamera::loop() {
   uint8_t *frame_data = this->frame_buffers_[buf.index];
   size_t frame_size = buf.bytesused > 0 ? buf.bytesused : this->frame_buf_size_;
 
-  // Apply software white balance correction to RGB565 data
-  // The ISP demosaic produces green-biased output without AWB.
-  // RGB565 layout: RRRR RGGG GGGB BBBB (big-endian: high byte first)
-  // On little-endian (ESP32-P4): byte[0] = GGGB BBBB, byte[1] = RRRR RGGG
+  // Apply software white balance + tone mapping to RGB565 data.
+  //
+  // The ISP demosaic produces green-biased output without AWB and, because no
+  // IPA tuning config is registered in this build, the ISP's own gamma/AE/AGC
+  // never run. We therefore do white balance and tone correction in software,
+  // where the result is deterministic and directly observable.
+  //
+  // RGB565 layout (little-endian ESP32-P4): byte[0] = GGGB BBBB, byte[1] = RRRR RGGG
+  // so as a uint16_t: bits 15-11 = R (5), bits 10-5 = G (6), bits 4-0 = B (5).
   {
+    if (!this->lut_ready_) {
+      this->build_lut_();
+    }
+
     uint16_t *pixels = (uint16_t *)frame_data;
     size_t num_pixels = frame_size / 2;
 
-    // White balance correction
+    // Periodic histogram of the incoming luma so the logs show whether the
+    // sensor produces a dark signal or the tone curve is at fault. Frames 1-5
+    // and then every 50th: the very first frame after stream start is usually
+    // black, so a one-shot on frame 1 is misleading.
+    ++this->frame_count_;
+    if ((this->frame_count_ <= 5 || this->frame_count_ % 50 == 0) && num_pixels > 0) {
+      uint32_t buckets[16] = {};
+      uint32_t lo = 255;
+      uint32_t hi = 0;
+      uint64_t sum = 0;
+      for (size_t i = 0; i < num_pixels; i++) {
+        uint16_t px = pixels[i];
+        uint32_t g6 = (px >> 5) & 0x3F;      // 6-bit green is the best luma proxy
+        uint32_t g = (g6 << 2) | (g6 >> 4);  // expand to 8 bits
+        buckets[g >> 4]++;                   // 16 buckets of 16
+        if (g < lo) lo = g;
+        if (g > hi) hi = g;
+        sum += g;
+      }
+      ESP_LOGI(TAG, "Input luma (pre-curve): min=%u max=%u mean=%u", (unsigned) lo, (unsigned) hi,
+               (unsigned) (sum / num_pixels));
+      ESP_LOGD(TAG, "  histogram 16x16: %u/%u/%u/%u/%u/%u/%u/%u/%u/%u/%u/%u/%u/%u/%u/%u",
+               (unsigned) buckets[0], (unsigned) buckets[1], (unsigned) buckets[2], (unsigned) buckets[3],
+               (unsigned) buckets[4], (unsigned) buckets[5], (unsigned) buckets[6], (unsigned) buckets[7],
+               (unsigned) buckets[8], (unsigned) buckets[9], (unsigned) buckets[10], (unsigned) buckets[11],
+               (unsigned) buckets[12], (unsigned) buckets[13], (unsigned) buckets[14], (unsigned) buckets[15]);
+    }
+
     for (size_t i = 0; i < num_pixels; i++) {
       uint16_t px = pixels[i];
-      uint32_t r = (px >> 11) & 0x1F;  // 5 bits
-      uint32_t g = (px >> 5) & 0x3F;   // 6 bits
-      uint32_t b = px & 0x1F;           // 5 bits
+      uint32_t r5 = (px >> 11) & 0x1F;  // 5 bits
+      uint32_t g6 = (px >> 5) & 0x3F;   // 6 bits
+      uint32_t b5 = px & 0x1F;          // 5 bits
 
-      // Boost red and blue to compensate for green Bayer dominance
-      // Gains: R=1.3, G=0.9, B=1.3 (gentle correction preserving brightness)
+      // Expand to 8 bits so the LUT and gains have enough precision.
+      uint32_t r = (r5 << 3) | (r5 >> 2);
+      uint32_t g = (g6 << 2) | (g6 >> 4);
+      uint32_t b = (b5 << 3) | (b5 >> 2);
+
+      // White balance: boost red/blue to compensate for green Bayer dominance.
       r = (r * 166) >> 7;  // * 1.30
       g = (g * 115) >> 7;  // * 0.90
       b = (b * 166) >> 7;  // * 1.30
+      if (r > 255) r = 255;
+      if (g > 255) g = 255;
+      if (b > 255) b = 255;
 
-      // Clamp
-      if (r > 31) r = 31;
-      if (g > 63) g = 63;
-      if (b > 31) b = 31;
+      // Tone mapping (gamma / gain / black lift), then back to 5/6 bits.
+      r5 = this->apply_lut_((uint8_t) r) >> 3;
+      g6 = this->apply_lut_((uint8_t) g) >> 2;
+      b5 = this->apply_lut_((uint8_t) b) >> 3;
 
-      pixels[i] = (r << 11) | (g << 5) | b;
+      pixels[i] = (uint16_t) ((r5 << 11) | (g6 << 5) | b5);
     }
 
     // Software vertical flip (swap rows top-to-bottom)

@@ -42,33 +42,42 @@
              .pclk = 81666700,
              .vts = 1164,
              .hts = 2280,
-             .bayer_type = ESP_CAM_SENSOR_BAYER_GBRG,
-         }
-     },
-     {
-         .isp_v1_info = {
-             .version = SENSOR_ISP_INFO_VERSION_DEFAULT,
-             .pclk = 81666700,
+            .exp_def = 0x46c,
+            .gain_def = 0x100,
+            .tline_ns = 22222,
+            .bayer_type = ESP_CAM_SENSOR_BAYER_GBRG,
+        }
+    },
+    {
+        .isp_v1_info = {
+            .version = SENSOR_ISP_INFO_VERSION_DEFAULT,
+            .pclk = 81666700,
             // .pclk = 88333333,
-             .vts = 1164,
-             .hts = 2280,
-             .bayer_type = ESP_CAM_SENSOR_BAYER_GBRG,
-         }
-     },
-     {
-         .isp_v1_info = {
-             .version = SENSOR_ISP_INFO_VERSION_DEFAULT,
-             .pclk = 80000000,
+            .vts = 1164,
+            .hts = 2280,
+            .exp_def = 0x46c,
+            .gain_def = 0x100,
+            .tline_ns = 22222,
+            .bayer_type = ESP_CAM_SENSOR_BAYER_GBRG,
+        }
+    },
+    {
+        .isp_v1_info = {
+            .version = SENSOR_ISP_INFO_VERSION_DEFAULT,
+            .pclk = 80000000,
             //  .pclk = 81666700,
-             .vts = 1164,
-             .hts = 2280,
-             .bayer_type = ESP_CAM_SENSOR_BAYER_GBRG,
-         }
-     },
- };
- 
- static const esp_cam_sensor_format_t ov02c10_format_info[] = {
-     {
+            .vts = 1164,
+            .hts = 2280,
+            .exp_def = 0x46c,
+            .gain_def = 0x100,
+            .tline_ns = 22222,
+            .bayer_type = ESP_CAM_SENSOR_BAYER_GBRG,
+        }
+    },
+};
+
+static const esp_cam_sensor_format_t ov02c10_format_info[] = {
+    {
          .name = "MIPI_1lane_24Minput_RAW10_1288x728_30fps",
          .format = ESP_CAM_SENSOR_PIXFORMAT_RAW10,
          .port = ESP_CAM_SENSOR_MIPI_CSI,
@@ -294,7 +303,10 @@
          qdesc->number.minimum = 2;
          qdesc->number.maximum = 235;
          qdesc->number.step = 1;
-         qdesc->default_value = 0;
+        /* Was 0, which is below `minimum` and gets clamped to the floor by
+         * esp_video's ISP pipeline, leaving the AE target at its darkest
+         * setting. Use the same default the driver applies in set_format(). */
+        qdesc->default_value = OV02C10_AE_TARGET_DEFAULT;
          break;
      default: {
          ESP_LOGI(TAG, "id=%"PRIx32" is not supported", qdesc->id);
