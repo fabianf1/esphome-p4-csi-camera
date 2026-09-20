@@ -61,15 +61,8 @@ P4CSICamera *global_p4_csi_camera = nullptr;  // NOLINT
 // ===========================================================================
 // P4CSICameraImage
 // ===========================================================================
-
-P4CSICameraImage::P4CSICameraImage(P4CameraFrameBuffer *buffer, uint8_t requesters)
-    : buffer_(buffer), requesters_(requesters) {}
-
-uint8_t *P4CSICameraImage::get_data_buffer() { return this->buffer_->data; }
-size_t P4CSICameraImage::get_data_length() { return this->buffer_->length; }
-bool P4CSICameraImage::was_requested_by(camera::CameraRequester requester) const {
-  return this->requesters_ & (1 << (uint8_t)requester);
-}
+// (Header-only: owns its data via a lease on a JPEG slot, so nothing can
+// overwrite the bytes while readers are still consuming the image.)
 
 // ===========================================================================
 // P4CSICameraImageReader
@@ -222,17 +215,19 @@ void P4CSICamera::set_ae_target_runtime(int target) {
   }
   if (target < 2) {
     target = 2;
-  } else if (target > 128) {
-    target = 128;
+  } else if (target > 200) {
+    target = 200;
   }
 
+  // Best-effort sensor-side write: the driver's AE-target control only
+  // accepts 2-128 (and has no visible effect on this board anyway).
   struct v4l2_ext_controls controls = {};
   struct v4l2_ext_control control[1] = {};
   controls.ctrl_class = V4L2_CID_CAMERA_CLASS;
   controls.count = 1;
   controls.controls = control;
   control[0].id = V4L2_CID_EXPOSURE;
-  control[0].value = target;
+  control[0].value = target > 128 ? 128 : target;
   if (ioctl(this->video_fd_, VIDIOC_S_EXT_CTRLS, &controls) != 0) {
     ESP_LOGW(TAG, "Sensor AE-target register write failed (errno=%d); software AE still applies the target",
              errno);
@@ -533,20 +528,25 @@ void P4CSICamera::setup() {
     return;
   }
 
-  // Allocate JPEG output buffer using the JPEG encoder's aligned allocator
-  this->jpeg_out_buf_size_ = this->frame_buf_size_;
+  // Allocate the rotating JPEG output slots. Each slot gets its own aligned
+  // buffer and a lease (a shared_ptr with a no-op deleter - the memory lives
+  // for the lifetime of the device). The lease's use_count is what makes a
+  // slot "free": only the slot itself holds it until a published image adds
+  // a reader-owned reference.
   jpeg_encode_memory_alloc_cfg_t mem_cfg = {};
   mem_cfg.buffer_direction = JPEG_ENC_ALLOC_OUTPUT_BUFFER;
-  this->jpeg_out_buf_ = (uint8_t *)jpeg_alloc_encoder_mem(this->jpeg_out_buf_size_, &mem_cfg, &this->jpeg_out_buf_size_);
-  if (!this->jpeg_out_buf_) {
-    ESP_LOGE(TAG, "Failed to alloc JPEG output buffer");
-    this->mark_failed();
-    return;
+  for (int i = 0; i < NUM_JPEG_SLOTS; i++) {
+    JpegSlot &slot = this->jpeg_slots_[i];
+    slot.data = (uint8_t *) jpeg_alloc_encoder_mem(JPEG_SLOT_HINT, &mem_cfg, &slot.cap);
+    if (slot.data == nullptr) {
+      ESP_LOGE(TAG, "Failed to alloc JPEG output slot %d", i);
+      this->mark_failed();
+      return;
+    }
+    slot.lease = std::shared_ptr<uint8_t>(slot.data, [](uint8_t *) {});
   }
-
-  this->jpeg_buffer_.data = this->jpeg_out_buf_;
-  this->jpeg_buffer_.width = this->frame_width_;
-  this->jpeg_buffer_.height = this->frame_height_;
+  ESP_LOGI(TAG, "Allocated %d JPEG output slots of %zu bytes", NUM_JPEG_SLOTS,
+           this->jpeg_slots_[0].cap);
 
   this->initialized_ = true;
   ESP_LOGI(TAG, "Camera initialized successfully! Streaming %dx%d", this->frame_width_, this->frame_height_);
@@ -656,6 +656,9 @@ void P4CSICamera::loop() {
     uint32_t awb_sum_r = 0;
     uint32_t awb_sum_g = 0;
     uint32_t awb_sum_b = 0;
+    // Pixels with at least one saturated output channel: tells the AE loop
+    // when more gain would only blow out highlights.
+    uint32_t sat_px = 0;
 
     for (size_t i = 0; i < num_pixels; i++) {
       uint16_t px = pixels[i];
@@ -687,6 +690,9 @@ void P4CSICamera::loop() {
       b5 = this->apply_lut_((uint8_t) b) >> 3;
 
       pixels[i] = (uint16_t) ((r5 << 11) | (g6 << 5) | b5);
+      if (r5 == 31 || g6 == 63 || b5 == 31) {
+        sat_px++;
+      }
     }
 
     // Gray-world auto white balance and software auto exposure, both driven
@@ -722,31 +728,36 @@ void P4CSICamera::loop() {
       }
 
       if (sw_ae_active && mean_g > 3.0f) {
-        const float target = (float) this->ae_target_;  // 2-128
-        // One correction step: 25% of the way toward the exact factor, the
-        // per-frame factor clamped to [0.5, 2.0] and the absolute gain to
-        // [0.25, 4.0]. At 2 fps this settles in a few seconds and the caps
-        // keep near-black scenes from multiplying noise into full white.
-        float factor = target / mean_g;
-        if (factor < 0.5f) {
-          factor = 0.5f;
-        } else if (factor > 2.0f) {
-          factor = 2.0f;
+        // The measurement is pre-curve (raw), so the target maps to an
+        // absolute gain: final mean luma ~= raw mean x average WB gain x
+        // sw_gain. Steer sw_gain toward target / (raw x WB avg) - a true
+        // fixed point. (Scaling the current gain by the error instead has
+        // none: the raw measurement never responds to the gain, so the gain
+        // just ramps into a clamp - one direction ends pitch dark, the
+        // other clipped white.) IIR step = 25% of the remaining error;
+        // the 2% deadband keeps sensor noise from churning the LUT once
+        // converged.
+        const float target = (float) this->ae_target_;
+        const float wb_avg = (this->sw_wb_r_ + this->sw_wb_g_ + this->sw_wb_b_) / 3.0f;
+        float desired = target / (mean_g * wb_avg);
+        // Already clipping highlights: hold gain instead of brightening.
+        const bool clipped = sat_px > num_pixels / 32;  // >3% saturated
+        if (clipped && desired > this->sw_gain_) {
+          desired = this->sw_gain_;
         }
-        float gain = this->sw_gain_ * (1.0f + 0.25f * (factor - 1.0f));
-        if (gain < 0.25f) {
-          gain = 0.25f;
-        } else if (gain > 4.0f) {
-          gain = 4.0f;
+        if (desired < 0.25f) {
+          desired = 0.25f;
+        } else if (desired > 4.0f) {
+          desired = 4.0f;
         }
-        if (fabsf(gain - this->sw_gain_) > 0.003f) {
-          this->sw_gain_ = gain;
+        if (fabsf(desired - this->sw_gain_) > 0.02f) {
+          this->sw_gain_ += 0.25f * (desired - this->sw_gain_);
           this->lut_ready_ = false;  // rebuilt at the start of the next frame
         }
 
         if (this->frame_count_ % 50 == 0) {
-          ESP_LOGI(TAG, "AE: luma %.0f -> target %.0f (sw_gain %.3f)", mean_g, target,
-                   this->sw_gain_);
+          ESP_LOGI(TAG, "AE: raw luma %.0f -> target %.0f (sw_gain %.3f%s)", mean_g, target,
+                   this->sw_gain_, clipped ? ", highlights clipped" : "");
         }
       }
     }
@@ -779,7 +790,21 @@ void P4CSICamera::loop() {
   // Feed the watchdog before heavy encode operation
   esp_task_wdt_reset();
 
-  // Encode directly from the V4L2 buffer (hardware JPEG encoder uses DMA, fast)
+  // Encode into a free JPEG slot. If every slot is still owned by a slow
+  // reader, drop this frame rather than overwrite bytes being transmitted:
+  // readers always get complete, untorn JPEGs, and the cadence recovers on
+  // the next tick.
+  JpegSlot *slot = this->acquire_jpeg_slot_();
+  if (slot == nullptr) {
+    ESP_LOGD(TAG, "All JPEG slots in flight, dropping frame");
+    if (ioctl(this->video_fd_, VIDIOC_QBUF, &buf) != 0) {
+      ESP_LOGW(TAG, "VIDIOC_QBUF failed");
+    }
+    this->last_update_ = now;
+    return;
+  }
+
+  // Hardware JPEG encode (DMA): V4L2 buffer in, slot out.
   jpeg_encode_cfg_t enc_cfg = {};
   enc_cfg.src_type = JPEG_ENCODE_IN_FORMAT_RGB565;
   enc_cfg.sub_sample = JPEG_DOWN_SAMPLING_YUV420;
@@ -790,10 +815,9 @@ void P4CSICamera::loop() {
   uint32_t jpeg_size = 0;
   esp_err_t err = jpeg_encoder_process(this->jpeg_handle_, &enc_cfg,
                                        frame_data, frame_size,
-                                       this->jpeg_out_buf_, this->jpeg_out_buf_size_,
-                                       &jpeg_size);
+                                       slot->data, slot->cap, &jpeg_size);
 
-  // Return the buffer after encoding
+  // Return the V4L2 buffer after encoding
   if (ioctl(this->video_fd_, VIDIOC_QBUF, &buf) != 0) {
     ESP_LOGW(TAG, "VIDIOC_QBUF failed");
   }
@@ -803,7 +827,6 @@ void P4CSICamera::loop() {
     return;
   }
 
-  this->jpeg_buffer_.length = (size_t)jpeg_size;
   this->last_update_ = now;
 
   ESP_LOGD(TAG, "Frame: %dx%d, JPEG: %d bytes", this->frame_width_, this->frame_height_, jpeg_size);
@@ -812,7 +835,10 @@ void P4CSICamera::loop() {
     uint8_t requesters = this->single_requesters_ | this->stream_requesters_;
     this->single_requesters_ = 0;
 
-    auto image = std::make_shared<P4CSICameraImage>(&this->jpeg_buffer_, requesters);
+    // The image adds a reference on the slot's lease; the slot becomes free
+    // again only when its last reader releases the image.
+    auto image = std::make_shared<P4CSICameraImage>(slot->data, (size_t) jpeg_size, requesters,
+                                                    slot->lease);
     this->current_image_ = image;
     this->new_image_callback_.call(image);
     for (auto *listener : this->listeners_) {
@@ -820,6 +846,17 @@ void P4CSICamera::loop() {
     }
     this->current_image_.reset();
   }
+}
+
+P4CSICamera::JpegSlot *P4CSICamera::acquire_jpeg_slot_() {
+  for (int k = 0; k < NUM_JPEG_SLOTS; k++) {
+    const int i = (this->jpeg_slot_next_ + k) % NUM_JPEG_SLOTS;
+    if (this->jpeg_slots_[i].lease.use_count() == 1) {
+      this->jpeg_slot_next_ = (i + 1) % NUM_JPEG_SLOTS;
+      return &this->jpeg_slots_[i];
+    }
+  }
+  return nullptr;
 }
 
 void P4CSICamera::dump_config() {

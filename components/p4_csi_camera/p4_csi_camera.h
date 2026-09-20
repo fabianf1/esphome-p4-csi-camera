@@ -20,24 +20,26 @@ using namespace esphome::camera;
 
 class P4CSICamera;
 
-// Frame buffer wrapper
-struct P4CameraFrameBuffer {
-  uint8_t *data{nullptr};
-  size_t length{0};
-  size_t width{0};
-  size_t height{0};
-};
-
-// CameraImage implementation
+// CameraImage implementation. Owns its bytes via a lease on the JPEG slot
+// the frame was encoded into: while any reader still consumes the image the
+// slot cannot be reused, so a faster-following frame can never overwrite
+// data mid-transmission (the old single shared output buffer produced torn
+// images whenever a client was slower than the frame rate).
 class P4CSICameraImage : public camera::CameraImage {
  public:
-  P4CSICameraImage(P4CameraFrameBuffer *buffer, uint8_t requesters);
-  uint8_t *get_data_buffer() override;
-  size_t get_data_length() override;
-  bool was_requested_by(camera::CameraRequester requester) const override;
+  P4CSICameraImage(uint8_t *data, size_t length, uint8_t requesters,
+                   std::shared_ptr<uint8_t> lease)
+      : data_(data), length_(length), requesters_(requesters), lease_(std::move(lease)) {}
+  uint8_t *get_data_buffer() override { return this->data_; }
+  size_t get_data_length() override { return this->length_; }
+  bool was_requested_by(camera::CameraRequester requester) const override {
+    return this->requesters_ & (1 << (uint8_t)requester);
+  }
  protected:
-  P4CameraFrameBuffer *buffer_;
+  uint8_t *data_;
+  size_t length_;
   uint8_t requesters_;
+  std::shared_ptr<uint8_t> lease_;
 };
 
 // CameraImageReader implementation
@@ -192,9 +194,10 @@ class P4CSICamera : public camera::Camera {
   // enforces the AE target number by trimming the software gain. Locked:
   // exposure is frozen (software gain hold + sensor-side AGC disabled).
   bool ae_lock_{false};
-  // AE aim in mean luma (2-128). Written to the sensor AE-target register on
+  // AE aim as mean luma of the final image (2-200; 100 is a neutral default).
+  // Written to the sensor AE-target register (clamped to its 2-128 range) on
   // a best-effort basis and enforced in software while unlocked.
-  int ae_target_{80};
+  int ae_target_{100};
   uint8_t lut_[256]{};
   bool lut_ready_{false};
   uint32_t frame_count_{0};
@@ -204,12 +207,25 @@ class P4CSICamera : public camera::Camera {
   // Single-channel gray-world AWB update (see loop()).
   void awb_step_(float target, float *gain);
 
-  // JPEG encoder
+  // JPEG encoder. Output uses rotating slots: encode into a slot whose
+  // lease is no longer held by any reader, and hand the lease to the
+  // published image. If all slots are still owned by slow readers, the new
+  // frame is dropped instead of corrupting a live one.
   jpeg_encoder_handle_t jpeg_handle_{nullptr};
-  uint8_t *jpeg_out_buf_{nullptr};
-  size_t jpeg_out_buf_size_{0};
-  uint8_t *encode_src_buf_{nullptr};
-  P4CameraFrameBuffer jpeg_buffer_;
+  static constexpr int NUM_JPEG_SLOTS = 3;
+  // 1.5 MB per slot comfortably covers worst-case q40 JPEG for 1928x1092
+  // (typical frames are 100-400 KB); the encoder validates capacity.
+  static constexpr size_t JPEG_SLOT_HINT = 1536 * 1024;
+  struct JpegSlot {
+    uint8_t *data{nullptr};
+    size_t cap{0};
+    // use_count() == 1 means only the slot itself holds it (free to encode);
+    // a published image adds a reference until its last reader is done.
+    std::shared_ptr<uint8_t> lease{};
+  };
+  JpegSlot jpeg_slots_[NUM_JPEG_SLOTS]{};
+  int jpeg_slot_next_{0};
+  JpegSlot *acquire_jpeg_slot_();
 
   // State
   bool initialized_{false};

@@ -33,7 +33,7 @@ NUMBER_RANGES = {
     "white_balance_red": (0.1, 4.0, 0.01),
     "white_balance_green": (0.1, 4.0, 0.01),
     "white_balance_blue": (0.1, 4.0, 0.01),
-    "exposure_target": (2, 128, 1),
+    "exposure_target": (2, 200, 1),
 }
 
 P4CSICameraNumber = p4_csi_camera_ns.class_(
