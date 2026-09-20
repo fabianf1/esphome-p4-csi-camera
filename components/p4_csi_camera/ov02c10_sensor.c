@@ -301,7 +301,14 @@ static const esp_cam_sensor_format_t ov02c10_format_info[] = {
      case ESP_CAM_SENSOR_EXPOSURE_VAL:
          qdesc->type = ESP_CAM_SENSOR_PARAM_TYPE_NUMBER;
          qdesc->number.minimum = 2;
-         qdesc->number.maximum = 235;
+         /* This "exposure" is really the sensor's internal AE target (aim
+          * luma, 0-255). The esp_ipa AGC treats it as integration time and
+          * drives it to the reported maximum; near the top (like 235) the
+          * internal AE pins max gain/integration and hunts in dim light,
+          * which shows up as banding in the image. Cap the range so the
+          * IPA settles the sensor at a bright-but-stable aim point.
+          * Keep byte-identical with the copy in esp-video-components. */
+         qdesc->number.maximum = 128;
          qdesc->number.step = 1;
         /* Was 0, which is below `minimum` and gets clamped to the floor by
          * esp_video's ISP pipeline, leaving the AE target at its darkest

@@ -1,5 +1,7 @@
 """ESPHome ESP32-P4 MIPI CSI Camera Component."""
 
+import os
+
 import esphome.codegen as cg
 import esphome.config_validation as cv
 from esphome.const import CONF_ID, CONF_RESOLUTION
@@ -29,6 +31,11 @@ CONF_ISP_BRIGHTNESS = "isp_brightness"
 CONF_SW_GAMMA = "sw_gamma"
 CONF_SW_GAIN = "sw_gain"
 CONF_SW_BLACK = "sw_black"
+CONF_SW_WB_R = "sw_wb_r"
+CONF_SW_WB_G = "sw_wb_g"
+CONF_SW_WB_B = "sw_wb_b"
+CONF_SW_AWB = "sw_awb"
+CONF_AE_LOCK = "ae_lock"
 
 p4_csi_camera_ns = cg.esphome_ns.namespace("p4_csi_camera")
 P4CSICamera = p4_csi_camera_ns.class_(
@@ -64,9 +71,9 @@ CONFIG_SCHEMA = (
                 cv.float_range(min=0.1, max=2.5)
             ),
             cv.Optional(CONF_ISP_BRIGHTNESS, default=0): cv.int_range(min=-16, max=16),
-            # Software tone mapping (the ISP runs untuned in this build).
-            # sw_gamma < 1 lifts midtones; sw_gain scales the whole range;
-            # sw_black adds a flat lift. This is the primary brightness control.
+            # Software tone mapping. The esp_ipa pipeline drives the ISP
+            # gamma/contrast, so these stay neutral (1.0/1.0/0) unless you
+            # deliberately want a software curve on top of the ISP tuning.
             cv.Optional(CONF_SW_GAMMA, default=0.55): cv.All(
                 cv.float_range(min=0.1, max=2.5)
             ),
@@ -74,6 +81,31 @@ CONFIG_SCHEMA = (
                 cv.float_range(min=0.1, max=8.0)
             ),
             cv.Optional(CONF_SW_BLACK, default=0): cv.int_range(min=0, max=128),
+            # Software white-balance gains, neutral at 1.0. The esp_ipa
+            # AWB/CCM pipeline owns colour; use these only to compensate an
+            # untuned or misbehaving ISP by hand.
+            cv.Optional(CONF_SW_WB_R, default=1.0): cv.All(
+                cv.float_range(min=0.1, max=4.0)
+            ),
+            cv.Optional(CONF_SW_WB_G, default=1.0): cv.All(
+                cv.float_range(min=0.1, max=4.0)
+            ),
+            cv.Optional(CONF_SW_WB_B, default=1.0): cv.All(
+                cv.float_range(min=0.1, max=4.0)
+            ),
+            # Gray-world software auto white balance. Drives the sw_wb_* gains
+            # per frame so the channel means converge on neutral; the sw_wb_*
+            # values above are only the boot/warm-start point. The ISP's
+            # hardware WB module needs an ECO5 chip, so on rev1.3 boards this
+            # is the only automatic colour correction available.
+            cv.Optional(CONF_SW_AWB, default=False): cv.boolean,
+            # Lock auto exposure at boot. While unlocked, the "AE Target"
+            # number is enforced in software (mean-luma feedback on the
+            # software gain); locked, exposure is frozen (software gain hold
+            # + the sensor-side esp_ipa AGC disabled). The sensor-side
+            # AE-target register write is best-effort only - it has no
+            # visible effect on rev1.3 boards.
+            cv.Optional(CONF_AE_LOCK, default=False): cv.boolean,
         }
     )
     .extend(cv.COMPONENT_SCHEMA)
@@ -107,13 +139,17 @@ async def to_code(config):
     cg.add(var.set_sw_gamma(config[CONF_SW_GAMMA]))
     cg.add(var.set_sw_gain(config[CONF_SW_GAIN]))
     cg.add(var.set_sw_black(config[CONF_SW_BLACK]))
+    cg.add(var.set_sw_wb_r(config[CONF_SW_WB_R]))
+    cg.add(var.set_sw_wb_g(config[CONF_SW_WB_G]))
+    cg.add(var.set_sw_wb_b(config[CONF_SW_WB_B]))
+    cg.add(var.set_sw_awb(config[CONF_SW_AWB]))
+    cg.add(var.set_ae_lock(config[CONF_AE_LOCK]))
 
     cg.add_define("USE_P4_CSI_CAMERA")
 
     # ESP-IDF SDK config options needed for CSI camera
     for opt, val in {
         "CONFIG_CAMERA_OV02C10": True,
-        "CONFIG_CAMERA_OV02C10_AUTO_DETECT": True,
         "CONFIG_CAMERA_OV02C10_AUTO_DETECT_MIPI_INTERFACE_SENSOR": True,
         "CONFIG_MIPI_CSI_ISR_IRAM_SAFE": False,
         "CONFIG_JPEG_ENABLE_ENCODE_ENGINE": True,
@@ -126,29 +162,54 @@ async def to_code(config):
         "CONFIG_ESP_VIDEO_ENABLE_ISP": True,
         "CONFIG_ESP_VIDEO_ENABLE_ISP_PIPELINE_CONTROLLER": True,
         "CONFIG_ESP_VIDEO_DISABLE_MIPI_CSI_DRIVER_BACKUP_BUFFER": True,
-        "CONFIG_ESP_IPA_ENABLED": True,
+        # IPA algorithm modules. esp_ipa is a build-time code generator: it
+        # compiles the per-sensor JSON tuning file into esp_video_ipa_config.c.
+        # Without these switches the pipeline is created but every algorithm
+        # is a no-op, so the ISP stays untuned. (There is no CONFIG_ESP_IPA_ENABLED
+        # symbol — the pipeline itself is enabled by CONFIG_ESP_VIDEO_ENABLE_ISP
+        # plus a non-NULL esp_ipa_pipeline_get_config() result.)
+        "CONFIG_ESP_IPA_IAN_ALGORITHM": True,
+        "CONFIG_ESP_IPA_ADN_ALGORITHM": True,
+        "CONFIG_ESP_IPA_AWB_ALGORITHM": True,
+        "CONFIG_ESP_IPA_ACC_ALGORITHM": True,
+        "CONFIG_ESP_IPA_AGC_ALGORITHM": True,
+        "CONFIG_ESP_IPA_AEN_ALGORITHM": True,
+        "CONFIG_ESP_IPA_ATC_ALGORITHM": True,
+        "CONFIG_ESP_IPA_DETECT_METHOD_DYNAMIC_LINK": True,
         "CONFIG_ESP_TASK_WDT_TIMEOUT_S": 120,
         "CONFIG_ESP_TASK_WDT_CHECK_IDLE_TASK_CPU0": False,
         "CONFIG_ESP_TASK_WDT_CHECK_IDLE_TASK_CPU1": False,
     }.items():
         add_idf_sdkconfig_option(opt, val)
 
-    # Use official esp_video from registry + local OV02C10 driver
+    # esp-video-components fork: adds the OV02C10 sensor driver plus its IPA
+    # JSON tuning file (sensors/ov02c10/cfg/ov02c10_default.json) and the
+    # project_include.cmake branch that registers it with esp_ipa.
+    #
+    # Upstream has no OV02C10 support, so ESP_IPA_JSON_CONFIG_FILE_PATH stays
+    # empty and esp_ipa_config.py emits a stub whose
+    # esp_ipa_pipeline_get_config() returns NULL. esp_video_init() then skips
+    # esp_video_isp_pipeline_init() entirely and the ISP runs untuned.
+    #
+    # The fork lives in the workspace at esp-video-components/ and is consumed
+    # as a local path, so no git remote or pinned ref is required.
+    # This file is <workspace>/p4_csi_camera_repo/components/p4_csi_camera/
+    # __init__.py, so four dirnames get to the workspace root.
+    ESP_VIDEO_FORK = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(
+            os.path.abspath(__file__))))),
+        "esp-video-components",
+    )
+
     add_idf_component(
         name="esp_video",
-        repo="https://github.com/espressif/esp-video-components.git",
-        path="esp_video",
-        ref="master",
+        path=os.path.join(ESP_VIDEO_FORK, "esp_video"),
     )
     add_idf_component(
         name="esp_cam_sensor",
-        repo="https://github.com/espressif/esp-video-components.git",
-        path="esp_cam_sensor",
-        ref="master",
+        path=os.path.join(ESP_VIDEO_FORK, "esp_cam_sensor"),
     )
     add_idf_component(
         name="esp_ipa",
-        repo="https://github.com/espressif/esp-video-components.git",
-        path="esp_ipa",
-        ref="master",
+        path=os.path.join(ESP_VIDEO_FORK, "esp_ipa"),
     )

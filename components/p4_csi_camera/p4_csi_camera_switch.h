@@ -9,22 +9,34 @@
 namespace esphome {
 namespace p4_csi_camera {
 
-enum FlipMode : uint8_t {
-  FLIP_MODE_VERTICAL = 0,
-  FLIP_MODE_HORIZONTAL = 1,
+enum SwitchMode : uint8_t {
+  SWITCH_MODE_VERTICAL = 0,
+  SWITCH_MODE_HORIZONTAL = 1,
+  SWITCH_MODE_AE_LOCK = 2,
+  SWITCH_MODE_AWB = 3,
 };
 
-class P4CSICameraFlipSwitch : public switch_::Switch, public Component {
+class P4CSICameraSwitch : public switch_::Switch, public Component {
  public:
   void set_camera(P4CSICamera *camera) { this->camera_ = camera; }
-  void set_flip_mode(uint8_t mode) { this->flip_mode_ = (FlipMode) mode; }
+  void set_switch_mode(uint8_t mode) { this->switch_mode_ = (SwitchMode) mode; }
 
   void setup() override {
     bool state;
-    if (this->flip_mode_ == FLIP_MODE_VERTICAL) {
-      state = this->camera_->get_vertical_flip();
-    } else {
-      state = this->camera_->get_horizontal_flip();
+    switch (this->switch_mode_) {
+      case SWITCH_MODE_HORIZONTAL:
+        state = this->camera_->get_horizontal_flip();
+        break;
+      case SWITCH_MODE_AE_LOCK:
+        state = this->camera_->get_ae_lock();
+        break;
+      case SWITCH_MODE_AWB:
+        state = this->camera_->get_sw_awb();
+        break;
+      case SWITCH_MODE_VERTICAL:
+      default:
+        state = this->camera_->get_vertical_flip();
+        break;
     }
     this->publish_state(state);
   }
@@ -33,16 +45,26 @@ class P4CSICameraFlipSwitch : public switch_::Switch, public Component {
 
  protected:
   void write_state(bool state) override {
-    if (this->flip_mode_ == FLIP_MODE_VERTICAL) {
-      this->camera_->set_vertical_flip_runtime(state);
-    } else {
-      this->camera_->set_horizontal_flip_runtime(state);
+    switch (this->switch_mode_) {
+      case SWITCH_MODE_HORIZONTAL:
+        this->camera_->set_horizontal_flip_runtime(state);
+        break;
+      case SWITCH_MODE_AE_LOCK:
+        this->camera_->set_ae_lock_runtime(state);
+        break;
+      case SWITCH_MODE_AWB:
+        this->camera_->set_sw_awb_runtime(state);
+        break;
+      case SWITCH_MODE_VERTICAL:
+      default:
+        this->camera_->set_vertical_flip_runtime(state);
+        break;
     }
     this->publish_state(state);
   }
 
   P4CSICamera *camera_{nullptr};
-  FlipMode flip_mode_{FLIP_MODE_VERTICAL};
+  SwitchMode switch_mode_{SWITCH_MODE_VERTICAL};
 };
 
 }  // namespace p4_csi_camera

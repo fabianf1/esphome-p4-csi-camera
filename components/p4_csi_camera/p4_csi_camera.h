@@ -76,9 +76,10 @@ class P4CSICamera : public camera::Camera {
   void set_isp_brightness(int brightness) { this->isp_brightness_ = brightness; }
 
   // Software tone mapping applied to every frame (see p4_csi_camera.cpp).
-  // The ISP runs untuned in this build, so tone correction is done in software
-  // where it is deterministic. sw_gamma < 1.0 lifts the midtones; 1.0 is a
-  // straight line. sw_gain scales the whole range, sw_black adds a flat lift.
+  // The esp_ipa pipeline drives the ISP gamma/contrast, so these stay neutral
+  // (1.0/1.0/0) unless you deliberately want a software curve on top.
+  // sw_gamma < 1.0 lifts the midtones; 1.0 is a straight line. sw_gain scales
+  // the whole range, sw_black adds a flat lift.
   void set_sw_gamma(float gamma) {
     this->sw_gamma_ = gamma;
     this->lut_ready_ = false;
@@ -92,14 +93,45 @@ class P4CSICamera : public camera::Camera {
     this->lut_ready_ = false;
   }
 
+  // Software white-balance gains applied per frame, 1.0 is neutral. The
+  // hardware WB module (WBG) needs an ECO5 chip, so on this board colour is
+  // corrected here. With sw_awb enabled these are only the starting point:
+  // the gray-world loop then retunes them every frame.
+  void set_sw_wb_r(float gain) { this->sw_wb_r_ = gain; }
+  void set_sw_wb_g(float gain) { this->sw_wb_g_ = gain; }
+  void set_sw_wb_b(float gain) { this->sw_wb_b_ = gain; }
+  // Gray-world software auto white balance (see loop()). Boot-time value;
+  // use the "Camera Auto White Balance" switch to toggle at runtime.
+  void set_sw_awb(bool awb) { this->sw_awb_ = awb; }
+  // Boot-time AGC lock. Locked = exposure frozen (software gain hold + the
+  // sensor-side AGC off); unlocked = the software AE loop follows the AE
+  // target number.
+  void set_ae_lock(bool lock) { this->ae_lock_ = lock; }
+
   // Runtime setters (apply immediately via V4L2 if initialized)
   void set_jpeg_quality_runtime(uint8_t quality);
   void set_vertical_flip_runtime(bool flip);
   void set_horizontal_flip_runtime(bool flip);
+  // Manual AE. Brightness control is software: with the lock off, loop()
+  // trims the software gain until the mean luma matches the AE target
+  // number. The lock freezes that loop and also stops the esp_ipa AGC from
+  // rewriting the sensor AE-target register (V4L2_CID_EXPOSURE) - a write
+  // path that has no visible effect on this board, kept for best effort.
+  void set_ae_lock_runtime(bool lock);
+  void set_ae_target_runtime(int target);
+  // Runtime AWB toggle (switch entity). Restarting the loop is seamless: the
+  // gray-world engine always warm-starts from the current sw_wb_* gains.
+  void set_sw_awb_runtime(bool awb);
 
   uint8_t get_jpeg_quality() const { return this->jpeg_quality_; }
   bool get_vertical_flip() const { return this->vertical_flip_; }
   bool get_horizontal_flip() const { return this->horizontal_flip_; }
+  float get_sw_wb_r() const { return this->sw_wb_r_; }
+  float get_sw_wb_g() const { return this->sw_wb_g_; }
+  float get_sw_wb_b() const { return this->sw_wb_b_; }
+  bool get_sw_awb() const { return this->sw_awb_; }
+  bool get_ae_lock() const { return this->ae_lock_; }
+  int get_ae_target() const { return this->ae_target_; }
 
   void setup() override;
   void loop() override;
@@ -133,9 +165,9 @@ class P4CSICamera : public camera::Camera {
   uint16_t frame_width_{0};
   uint16_t frame_height_{0};
 
-  // ISP (separate V4L2 M2M node). The esp_ipa tuning pipeline is not initialised
-  // in this build because no IPA JSON config is registered, so the ISP runs with
-  // no gamma curve. We apply one ourselves to lift the linear response.
+  // ISP (separate V4L2 M2M node). The esp_ipa pipeline (built from the fork's
+  // ov02c10_default.json) drives AWB/AEC/AGC/gamma/CCM per frame, so the
+  // manual controls below are only used when explicitly configured.
   int isp_fd_{-1};
   float isp_gamma_{0.45f};
   bool isp_brightness_set_{false};
@@ -149,12 +181,28 @@ class P4CSICamera : public camera::Camera {
   float sw_gamma_{0.55f};
   float sw_gain_{1.0f};
   int sw_black_{0};
+  // Software white-balance gains (1.0 = neutral). With sw_awb_ the gray-world
+  // loop in loop() rewrites these every frame; the WB number entities mirror
+  // them to HA.
+  float sw_wb_r_{1.0f};
+  float sw_wb_g_{1.0f};
+  float sw_wb_b_{1.0f};
+  bool sw_awb_{false};
+  // Boot-time AGC lock. Unlocked (default): the software AE loop in loop()
+  // enforces the AE target number by trimming the software gain. Locked:
+  // exposure is frozen (software gain hold + sensor-side AGC disabled).
+  bool ae_lock_{false};
+  // AE aim in mean luma (2-128). Written to the sensor AE-target register on
+  // a best-effort basis and enforced in software while unlocked.
+  int ae_target_{80};
   uint8_t lut_[256]{};
   bool lut_ready_{false};
   uint32_t frame_count_{0};
 
   void build_lut_();
   inline uint8_t apply_lut_(uint8_t value) const { return this->lut_[value]; }
+  // Single-channel gray-world AWB update (see loop()).
+  void awb_step_(float target, float *gain);
 
   // JPEG encoder
   jpeg_encoder_handle_t jpeg_handle_{nullptr};

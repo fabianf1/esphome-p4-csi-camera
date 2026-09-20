@@ -15,6 +15,8 @@
 
 // ISP control IDs / structs (V4L2_CID_USER_ESP_ISP_*, esp_video_isp_gamma_t, ...)
 #include "esp_video_isp_ioctl.h"
+// AGC lock/unlock for the manual AE controls
+#include "esp_video_isp_pipeline.h"
 
 #include <fcntl.h>
 #include <sys/ioctl.h>
@@ -101,14 +103,12 @@ P4CSICamera::P4CSICamera() { global_p4_csi_camera = this; }
 // ISP (M2M) node helpers
 //
 // esp_video registers the ISP as a separate memory-to-memory V4L2 device
-// (/dev/video20 in practice, driver='ISP'). esp_ipa is responsible for driving
-// the ISP's gamma / AWB / AGC from a per-sensor JSON tuning file, but this
-// build has no IPA JSON registered, so esp_ipa_pipeline_get_config() returns
-// NULL and esp_video_init() skips esp_video_isp_pipeline_init() entirely.
-//
-// Result: the ISP runs with its default (essentially linear) response, which
-// makes the image look extremely dark. We set a gamma curve on the ISP node
-// directly. The M2M node is never opened for capture, so opening it here does
+// (/dev/video20 in practice, driver='ISP'). The esp_ipa pipeline built from
+// the fork's ov02c10_default.json (ian/agc/adn/aen/acc) drives the ISP's
+// gamma and the sensor's internal AE target per frame, and is started inside
+// esp_video_init(). This build therefore leaves the ISP curve alone unless a
+// non-identity gamma is configured: a manual curve here would fight the aen
+// module. The M2M node is never opened for capture, so opening it here does
 // not disturb the capture stream.
 // ===========================================================================
 
@@ -193,6 +193,89 @@ void P4CSICamera::apply_isp_brightness_() {
   ESP_LOGI(TAG, "ISP brightness set to %d", this->isp_brightness_);
 }
 
+// Manual AE controls.
+//
+// Hardware reality check (learned on the board): V4L2_CID_EXPOSURE on the
+// OV02C10 shim driver writes the old-generation OmniVision AE-band registers
+// (0x3a0f...), and on this sensor they have no visible effect - neither when
+// the esp_ipa AGC writes them nor when we do. Brightness control therefore
+// lives in software: with AE unlocked, loop() trims the software gain until
+// the mean luma matches the AE target. The register write is still performed
+// (best effort, harmless), and the AGC lock still stops the AGC from writing
+// the register every frame.
+void P4CSICamera::set_ae_lock_runtime(bool lock) {
+  esp_err_t err = esp_video_isp_pipeline_set_agc_status(
+      lock ? ESP_VIDEO_ISP_PIPELINE_AGC_DISABLE : ESP_VIDEO_ISP_PIPELINE_AGC_ENABLE);
+  if (err != ESP_OK) {
+    ESP_LOGW(TAG, "Failed to %s AGC: %s", lock ? "lock" : "unlock", esp_err_to_name(err));
+    return;
+  }
+  this->ae_lock_ = lock;
+  ESP_LOGI(TAG, "AE %s", lock ? "locked (exposure frozen: software gain hold + sensor AGC disabled)"
+                              : "unlocked (software AE follows the AE target)");
+}
+
+void P4CSICamera::set_ae_target_runtime(int target) {
+  if (this->video_fd_ < 0) {
+    ESP_LOGW(TAG, "Cannot set AE target: camera not initialized");
+    return;
+  }
+  if (target < 2) {
+    target = 2;
+  } else if (target > 128) {
+    target = 128;
+  }
+
+  struct v4l2_ext_controls controls = {};
+  struct v4l2_ext_control control[1] = {};
+  controls.ctrl_class = V4L2_CID_CAMERA_CLASS;
+  controls.count = 1;
+  controls.controls = control;
+  control[0].id = V4L2_CID_EXPOSURE;
+  control[0].value = target;
+  if (ioctl(this->video_fd_, VIDIOC_S_EXT_CTRLS, &controls) != 0) {
+    ESP_LOGW(TAG, "Sensor AE-target register write failed (errno=%d); software AE still applies the target",
+             errno);
+    this->ae_target_ = target;
+    return;
+  }
+  this->ae_target_ = target;
+
+  // Read back once so the log shows whether the sensor driver accepted the
+  // control. The brightness effect comes from the software loop either way.
+  struct v4l2_ext_control rctl[1] = {};
+  controls.controls = rctl;
+  rctl[0].id = V4L2_CID_EXPOSURE;
+  if (ioctl(this->video_fd_, VIDIOC_G_EXT_CTRLS, &controls) == 0) {
+    ESP_LOGI(TAG, "AE target set to %d (sensor register reads back %d; software AE enforces it while unlocked)",
+             target, rctl[0].value);
+  } else {
+    ESP_LOGI(TAG, "AE target set to %d (software AE enforces it while unlocked)", target);
+  }
+}
+
+void P4CSICamera::set_sw_awb_runtime(bool awb) {
+  this->sw_awb_ = awb;
+  // No state to reset: the gray-world loop warm-starts from the current
+  // sw_wb_* gains on its next frame.
+  ESP_LOGI(TAG, "Software auto white balance %s", awb ? "enabled (gray-world)" : "disabled");
+}
+
+// One gray-world AWB update for a single channel: move the gain 25% toward
+// the gray-world target, clamped to [0.5, 2.0], ignoring targets within the
+// 2% deadband.
+void P4CSICamera::awb_step_(float target, float *gain) {
+  if (target < 0.5f) {
+    target = 0.5f;
+  } else if (target > 2.0f) {
+    target = 2.0f;
+  }
+  if (fabsf(target - *gain) < 0.02f) {
+    return;
+  }
+  *gain += 0.25f * (target - *gain);
+}
+
 // Build the 256-entry software tone-mapping LUT:
 //   out = clamp(((in/255)^gamma) * gain * 255 + black)
 // With gamma < 1 this lifts midtones, which is what a dark image needs. A
@@ -211,9 +294,13 @@ void P4CSICamera::build_lut_() {
   }
 
   this->lut_ready_ = true;
-  ESP_LOGI(TAG, "Software tone curve: gamma=%.2f gain=%.2f black=%d "
+  // DEBUG: the software AE loop rebuilds this LUT on every gain change while
+  // converging, so an INFO print here would spam the log (the periodic
+  // "AE:" line reports the gain instead).
+  ESP_LOGD(TAG, "Software tone curve: gamma=%.2f gain=%.2f black=%d wb_r=%.2f wb_g=%.2f wb_b=%.2f "
                 "(LUT 0->%u, 64->%u, 128->%u, 192->%u, 255->%u)",
            this->sw_gamma_, this->sw_gain_, this->sw_black_,
+           this->sw_wb_r_, this->sw_wb_g_, this->sw_wb_b_,
            this->lut_[0], this->lut_[64], this->lut_[128], this->lut_[192], this->lut_[255]);
 }
 
@@ -417,12 +504,24 @@ void P4CSICamera::setup() {
   this->apply_isp_gamma_();
   this->apply_isp_brightness_();
 
+  // Apply the boot-time AE lock if configured. esp_video_init() has started
+  // the esp_ipa pipeline by now (it is registered when the sensor exposes
+  // ISP info), so the AGC can be locked right away. With the lock on, both
+  // exposure loops (software gain trim and sensor-side AGC) stay frozen at
+  // the configured values; the target write is best-effort (see the comment
+  // on set_ae_lock_runtime - the sensor register path has no visible effect
+  // on this board).
+  if (this->ae_lock_) {
+    this->set_ae_lock_runtime(true);
+    this->set_ae_target_runtime(this->ae_target_);
+  }
+
   // Note: Flip/mirror is applied in software during the loop() frame processing.
   // V4L2_CID_VFLIP/HFLIP are not supported by this sensor driver.
 
-  // Note: Auto White Balance is handled by the esp_ipa (Image Processing Algorithm)
-  // component via CONFIG_ESP_VIDEO_ENABLE_ISP_PIPELINE_CONTROLLER.
-  // No manual V4L2 AWB control needed.
+  // Note: White balance is done in software in loop() (sw_wb_* gains, with
+  // optional gray-world automation via sw_awb). There is no hardware AWB on
+  // this chip revision and the V4L2 AWB controls do not exist here.
 
   // Step 7: Init JPEG encoder
   jpeg_encode_engine_cfg_t jpeg_cfg = {};
@@ -481,12 +580,11 @@ void P4CSICamera::loop() {
   uint8_t *frame_data = this->frame_buffers_[buf.index];
   size_t frame_size = buf.bytesused > 0 ? buf.bytesused : this->frame_buf_size_;
 
-  // Apply software white balance + tone mapping to RGB565 data.
-  //
-  // The ISP demosaic produces green-biased output without AWB and, because no
-  // IPA tuning config is registered in this build, the ISP's own gamma/AE/AGC
-  // never run. We therefore do white balance and tone correction in software,
-  // where the result is deterministic and directly observable.
+  // Apply software white balance (+ optional gray-world automation) and tone
+  // mapping to RGB565 data. The ISP demosaic produces a green-biased image
+  // and this board (pre-ECO5) has no hardware WB gain module, so colour is
+  // corrected here, where the result is deterministic and directly
+  // observable. The esp_ipa pipeline keeps owning gamma and the sensor AE.
   //
   // RGB565 layout (little-endian ESP32-P4): byte[0] = GGGB BBBB, byte[1] = RRRR RGGG
   // so as a uint16_t: bits 15-11 = R (5), bits 10-5 = G (6), bits 4-0 = B (5).
@@ -508,23 +606,56 @@ void P4CSICamera::loop() {
       uint32_t lo = 255;
       uint32_t hi = 0;
       uint64_t sum = 0;
+      // Per-channel sums for white-balance calibration: aim the camera at
+      // something neutral grey, then raise the WB gain of the lowest channel
+      // until the three means are equal (the log prints the suggested gains).
+      uint64_t sum_r = 0;
+      uint64_t sum_b = 0;
       for (size_t i = 0; i < num_pixels; i++) {
         uint16_t px = pixels[i];
+        uint32_t r5 = (px >> 11) & 0x1F;
         uint32_t g6 = (px >> 5) & 0x3F;      // 6-bit green is the best luma proxy
-        uint32_t g = (g6 << 2) | (g6 >> 4);  // expand to 8 bits
+        uint32_t b5 = px & 0x1F;
+        uint32_t r = (r5 << 3) | (r5 >> 2);  // expand to 8 bits
+        uint32_t g = (g6 << 2) | (g6 >> 4);
+        uint32_t b = (b5 << 3) | (b5 >> 2);
         buckets[g >> 4]++;                   // 16 buckets of 16
         if (g < lo) lo = g;
         if (g > hi) hi = g;
         sum += g;
+        sum_r += r;
+        sum_b += b;
       }
+      uint32_t mean_g = (uint32_t) (sum / num_pixels);
+      uint32_t mean_r = (uint32_t) (sum_r / num_pixels);
+      uint32_t mean_b = (uint32_t) (sum_b / num_pixels);
       ESP_LOGI(TAG, "Input luma (pre-curve): min=%u max=%u mean=%u", (unsigned) lo, (unsigned) hi,
-               (unsigned) (sum / num_pixels));
+               (unsigned) mean_g);
+      ESP_LOGI(TAG, "Channel means (pre-WB): r=%u g=%u b=%u", (unsigned) mean_r, (unsigned) mean_g,
+               (unsigned) mean_b);
+      if (mean_r > 0 && mean_b > 0) {
+        ESP_LOGI(TAG, "WB hint for neutral grey: wb_r=%.2f wb_b=%.2f", mean_g / (float) mean_r,
+                 mean_g / (float) mean_b);
+      }
       ESP_LOGD(TAG, "  histogram 16x16: %u/%u/%u/%u/%u/%u/%u/%u/%u/%u/%u/%u/%u/%u/%u/%u",
                (unsigned) buckets[0], (unsigned) buckets[1], (unsigned) buckets[2], (unsigned) buckets[3],
                (unsigned) buckets[4], (unsigned) buckets[5], (unsigned) buckets[6], (unsigned) buckets[7],
                (unsigned) buckets[8], (unsigned) buckets[9], (unsigned) buckets[10], (unsigned) buckets[11],
                (unsigned) buckets[12], (unsigned) buckets[13], (unsigned) buckets[14], (unsigned) buckets[15]);
     }
+
+    // Software white-balance gains as /128 fixed-point multipliers. 1.0
+    // becomes 128, i.e. an exact identity, so a neutral config is free.
+    uint32_t wb_r = (uint32_t) (this->sw_wb_r_ * 128.0f + 0.5f);
+    uint32_t wb_g = (uint32_t) (this->sw_wb_g_ * 128.0f + 0.5f);
+    uint32_t wb_b = (uint32_t) (this->sw_wb_b_ * 128.0f + 0.5f);
+
+    // Per-channel sums of the pre-WB 8-bit values for the gray-world AWB and
+    // software AE loops below. uint32_t cannot overflow:
+    // 1928*1092 pixels * 255 < 2^32.
+    uint32_t awb_sum_r = 0;
+    uint32_t awb_sum_g = 0;
+    uint32_t awb_sum_b = 0;
 
     for (size_t i = 0; i < num_pixels; i++) {
       uint16_t px = pixels[i];
@@ -537,10 +668,15 @@ void P4CSICamera::loop() {
       uint32_t g = (g6 << 2) | (g6 >> 4);
       uint32_t b = (b5 << 3) | (b5 >> 2);
 
-      // White balance: boost red/blue to compensate for green Bayer dominance.
-      r = (r * 166) >> 7;  // * 1.30
-      g = (g * 115) >> 7;  // * 0.90
-      b = (b * 166) >> 7;  // * 1.30
+      awb_sum_r += r;
+      awb_sum_g += g;
+      awb_sum_b += b;
+
+      // Software white balance (sw_wb_r/g/b, neutral at 1.0; driven by the
+      // gray-world loop below when sw_awb is on).
+      r = (r * wb_r) >> 7;
+      g = (g * wb_g) >> 7;
+      b = (b * wb_b) >> 7;
       if (r > 255) r = 255;
       if (g > 255) g = 255;
       if (b > 255) b = 255;
@@ -551,6 +687,68 @@ void P4CSICamera::loop() {
       b5 = this->apply_lut_((uint8_t) b) >> 3;
 
       pixels[i] = (uint16_t) ((r5 << 11) | (g6 << 5) | b5);
+    }
+
+    // Gray-world auto white balance and software auto exposure, both driven
+    // by the means of the just-measured (pre-WB, pre-curve) frame and both
+    // deliberately sluggish so lighting steps don't pump the image.
+    //
+    // AWB assumes the scene average is neutral and steers each channel's
+    // gain until its mean matches the overall mean. 2% deadband; frozen on
+    // very dark or blown-out frames where the means are noise.
+    //
+    // AE trims the software gain (LUT) until the mean luma matches the AE
+    // target number. This is what makes "Camera AE Target" actually work:
+    // the sensor-side AE-target register path has no visible effect on this
+    // board (see set_ae_lock_runtime), so brightness is enforced here. Green
+    // is measured pre-curve, where the LUT gain maps linearly, so the IIR
+    // converges regardless of gamma.
+    const bool sw_ae_active = !this->ae_lock_;
+    if ((this->sw_awb_ || sw_ae_active) && num_pixels > 0) {
+      const float mean_r = (float) awb_sum_r / (float) num_pixels;
+      const float mean_g = (float) awb_sum_g / (float) num_pixels;
+      const float mean_b = (float) awb_sum_b / (float) num_pixels;
+
+      if (this->sw_awb_ && mean_g >= 24.0f && mean_g <= 240.0f && mean_r > 0.0f && mean_b > 0.0f) {
+        const float reference = (mean_r + mean_g + mean_b) / 3.0f;
+        this->awb_step_(reference / mean_r, &this->sw_wb_r_);
+        this->awb_step_(reference / mean_g, &this->sw_wb_g_);
+        this->awb_step_(reference / mean_b, &this->sw_wb_b_);
+
+        if (this->frame_count_ % 50 == 0) {
+          ESP_LOGI(TAG, "AWB gains: r=%.3f g=%.3f b=%.3f (channel means r=%.0f g=%.0f b=%.0f)",
+                   this->sw_wb_r_, this->sw_wb_g_, this->sw_wb_b_, mean_r, mean_g, mean_b);
+        }
+      }
+
+      if (sw_ae_active && mean_g > 3.0f) {
+        const float target = (float) this->ae_target_;  // 2-128
+        // One correction step: 25% of the way toward the exact factor, the
+        // per-frame factor clamped to [0.5, 2.0] and the absolute gain to
+        // [0.25, 4.0]. At 2 fps this settles in a few seconds and the caps
+        // keep near-black scenes from multiplying noise into full white.
+        float factor = target / mean_g;
+        if (factor < 0.5f) {
+          factor = 0.5f;
+        } else if (factor > 2.0f) {
+          factor = 2.0f;
+        }
+        float gain = this->sw_gain_ * (1.0f + 0.25f * (factor - 1.0f));
+        if (gain < 0.25f) {
+          gain = 0.25f;
+        } else if (gain > 4.0f) {
+          gain = 4.0f;
+        }
+        if (fabsf(gain - this->sw_gain_) > 0.003f) {
+          this->sw_gain_ = gain;
+          this->lut_ready_ = false;  // rebuilt at the start of the next frame
+        }
+
+        if (this->frame_count_ % 50 == 0) {
+          ESP_LOGI(TAG, "AE: luma %.0f -> target %.0f (sw_gain %.3f)", mean_g, target,
+                   this->sw_gain_);
+        }
+      }
     }
 
     // Software vertical flip (swap rows top-to-bottom)
