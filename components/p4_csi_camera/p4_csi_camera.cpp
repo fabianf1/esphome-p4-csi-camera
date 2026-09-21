@@ -242,8 +242,8 @@ void P4CSICamera::set_ae_target_runtime(int target) {
   controls.controls = rctl;
   rctl[0].id = V4L2_CID_EXPOSURE;
   if (ioctl(this->video_fd_, VIDIOC_G_EXT_CTRLS, &controls) == 0) {
-    ESP_LOGI(TAG, "AE target set to %d (sensor register reads back %d; software AE enforces it while unlocked)",
-             target, rctl[0].value);
+    ESP_LOGI(TAG, "AE target set to %d (sensor register reads back %ld; software AE enforces it while unlocked)",
+             target, (long) rctl[0].value);
   } else {
     ESP_LOGI(TAG, "AE target set to %d (software AE enforces it while unlocked)", target);
   }
@@ -271,38 +271,66 @@ void P4CSICamera::awb_step_(float target, float *gain) {
   *gain += 0.25f * (target - *gain);
 }
 
-// Build the 256-entry software tone-mapping LUT:
+// Build the three fused per-channel LUTs. Each entry maps a raw RGB565
+// component value straight to its final 5/6-bit output, with the white
+// balance gain and the tone curve
 //   out = clamp(((in/255)^gamma) * gain * 255 + black)
-// With gamma < 1 this lifts midtones, which is what a dark image needs. A
-// straight-line LUT (gamma == 1, gain == 1, black == 0) is an identity map.
-void P4CSICamera::build_lut_() {
-  for (int i = 0; i < 256; i++) {
-    double v = pow((double) i / 255.0, (double) this->sw_gamma_) * (double) this->sw_gain_ * 255.0;
-    v += (double) this->sw_black_;
+// already baked in. The per-pixel loop then only unpacks, does three table
+// lookups and repacks - no multiplies, no clamps.
+//
+// Rebuilt every frame by the pipeline task: 128 entries of pow() is
+// negligible (~tens of microseconds) and it makes runtime changes (WB number
+// entities, the AE gain loop, the AWB loop) apply on the very next frame
+// without any dirty-flag bookkeeping.
+void P4CSICamera::build_channel_luts_() {
+  // Snapshot the parameters once (runtime setters write aligned 32-bit
+  // values from other tasks; a torn *set* between two entries of one rebuild
+  // is impossible because each float load below happens before the loops).
+  const double gamma = (double) this->sw_gamma_;
+  const double gain = (double) this->sw_gain_;
+  const int black = this->sw_black_;
+  const float wb_r = this->sw_wb_r_;
+  const float wb_g = this->sw_wb_g_;
+  const float wb_b = this->sw_wb_b_;
 
+  // 256-entry tone curve, applied after the WB gain.
+  uint8_t tone[256];
+  for (int i = 0; i < 256; i++) {
+    double v = pow((double) i / 255.0, gamma) * gain * 255.0;
+    v += (double) black;
     if (v < 0.0) {
       v = 0.0;
     } else if (v > 255.0) {
       v = 255.0;
     }
-    this->lut_[i] = (uint8_t) (v + 0.5);
+    tone[i] = (uint8_t) (v + 0.5);
   }
 
-  this->lut_ready_ = true;
-  // DEBUG: the software AE loop rebuilds this LUT on every gain change while
-  // converging, so an INFO print here would spam the log (the periodic
-  // "AE:" line reports the gain instead).
-  ESP_LOGD(TAG, "Software tone curve: gamma=%.2f gain=%.2f black=%d wb_r=%.2f wb_g=%.2f wb_b=%.2f "
-                "(LUT 0->%u, 64->%u, 128->%u, 192->%u, 255->%u)",
-           this->sw_gamma_, this->sw_gain_, this->sw_black_,
-           this->sw_wb_r_, this->sw_wb_g_, this->sw_wb_b_,
-           this->lut_[0], this->lut_[64], this->lut_[128], this->lut_[192], this->lut_[255]);
+  // Fuse: raw index -> 8-bit expand -> *WB -> clamp -> tone -> final bits.
+  for (int i = 0; i < 32; i++) {
+    const uint32_t r8 = ((uint32_t) i << 3) | ((uint32_t) i >> 2);
+    uint32_t v = (uint32_t) (r8 * wb_r + 0.5f);
+    if (v > 255) v = 255;
+    this->lut_r_[i] = tone[v] >> 3;
+  }
+  for (int i = 0; i < 64; i++) {
+    const uint32_t g8 = ((uint32_t) i << 2) | ((uint32_t) i >> 4);
+    uint32_t v = (uint32_t) (g8 * wb_g + 0.5f);
+    if (v > 255) v = 255;
+    this->lut_g_[i] = tone[v] >> 2;
+  }
+  for (int i = 0; i < 32; i++) {
+    const uint32_t b8 = ((uint32_t) i << 3) | ((uint32_t) i >> 2);
+    uint32_t v = (uint32_t) (b8 * wb_b + 0.5f);
+    if (v > 255) v = 255;
+    this->lut_b_[i] = tone[v] >> 3;
+  }
 }
 
 void P4CSICamera::setup() {
   ESP_LOGI(TAG, "Setting up ESP32-P4 CSI Camera (OV02C10) via esp_video...");
   ESP_LOGI(TAG, "  Data lanes: %d", this->data_lanes_);
-  ESP_LOGI(TAG, "  Max update interval: %d ms", this->max_update_interval_);
+  ESP_LOGI(TAG, "  Max update interval: %u ms", (unsigned) this->max_update_interval_);
 
   // Force the OV02C10 sensor driver to be linked in (see comment near the top
   // of this file). Without a real reference the linker drops ov02c10_sensor.c
@@ -319,6 +347,10 @@ void P4CSICamera::setup() {
   csi_config.sccb_config.freq = 100000;
   csi_config.reset_pin = (gpio_num_t)-1;  // No reset pin
   csi_config.pwdn_pin = (gpio_num_t)-1;   // No power down pin
+  // With a mipi_dsi display the YAML esp_ldo component owns LDO channel 3
+  // (both PHYs run from it); esp_video's own acquire would then fail and
+  // take the camera down. See set_dont_init_ldo.
+  csi_config.dont_init_ldo = this->dont_init_ldo_;
 
   esp_video_init_config_t cam_config = {};
   cam_config.csi = &csi_config;
@@ -363,8 +395,8 @@ void P4CSICamera::setup() {
         continue;
       }
 
-      ESP_LOGI(TAG, "  %s: driver='%s' card='%s' caps=0x%08x",
-               path, cap.driver, cap.card, cap.capabilities);
+      ESP_LOGI(TAG, "  %s: driver='%s' card='%s' caps=0x%08lx",
+               path, cap.driver, cap.card, (unsigned long) cap.capabilities);
 
       // Remember the ISP meta node so we can drive its gamma and brightness
       // controls. Its caps are META_CAPTURE|EXT_PIX_FORMAT|STREAMING (see
@@ -407,8 +439,9 @@ void P4CSICamera::setup() {
     return;
   }
 
-  ESP_LOGI(TAG, "Default format: %dx%d, pixfmt=0x%08x",
-           fmt.fmt.pix.width, fmt.fmt.pix.height, fmt.fmt.pix.pixelformat);
+  ESP_LOGI(TAG, "Default format: %lux%lu, pixfmt=0x%08lx",
+           (unsigned long) fmt.fmt.pix.width, (unsigned long) fmt.fmt.pix.height,
+           (unsigned long) fmt.fmt.pix.pixelformat);
 
   // Log the pixel format as a FourCC string for readability
   char fourcc[5] = {};
@@ -430,8 +463,9 @@ void P4CSICamera::setup() {
     fourcc[1] = (char) ((fmt.fmt.pix.pixelformat >> 8) & 0xFF);
     fourcc[2] = (char) ((fmt.fmt.pix.pixelformat >> 16) & 0xFF);
     fourcc[3] = (char) ((fmt.fmt.pix.pixelformat >> 24) & 0xFF);
-    ESP_LOGI(TAG, "Actual format after S_FMT: %dx%d, pixfmt='%s' (0x%08x)",
-             fmt.fmt.pix.width, fmt.fmt.pix.height, fourcc, fmt.fmt.pix.pixelformat);
+    ESP_LOGI(TAG, "Actual format after S_FMT: %lux%lu, pixfmt='%s' (0x%08lx)",
+             (unsigned long) fmt.fmt.pix.width, (unsigned long) fmt.fmt.pix.height, fourcc,
+             (unsigned long) fmt.fmt.pix.pixelformat);
   }
 
   this->frame_width_ = fmt.fmt.pix.width;
@@ -548,303 +582,357 @@ void P4CSICamera::setup() {
   ESP_LOGI(TAG, "Allocated %d JPEG output slots of %zu bytes", NUM_JPEG_SLOTS,
            this->jpeg_slots_[0].cap);
 
+  // Scratch buffer for the software vertical flip (one row). Allocated once
+  // instead of per-frame alloca() so the pipeline task's stack stays small.
+  this->flip_row_buf_ = (uint8_t *) malloc(this->frame_width_ * 2);
+  if (this->flip_row_buf_ == nullptr) {
+    ESP_LOGE(TAG, "Failed to alloc flip row buffer");
+    this->mark_failed();
+    return;
+  }
+
   this->initialized_ = true;
   ESP_LOGI(TAG, "Camera initialized successfully! Streaming %dx%d", this->frame_width_, this->frame_height_);
+
+  // Start the pipeline task (see its declaration in the header for why this
+  // must not run in loop()). Core 0: loopTask (and with it, LVGL) is pinned
+  // to core 1. Priority 2: above idle, below the network tasks.
+  if (xTaskCreatePinnedToCore(&P4CSICamera::pipeline_task_trampoline_, "cam_pipeline", 8192, this, 2,
+                              &this->pipeline_task_handle_, 0) != pdPASS) {
+    ESP_LOGE(TAG, "Failed to create pipeline task");
+    this->mark_failed();
+    return;
+  }
+  ESP_LOGI(TAG, "Pipeline task started on core 0");
 }
 
 void P4CSICamera::loop() {
-  if (!this->initialized_) return;
+  // The frame pipeline runs in its own task (see pipeline_task_); loopTask
+  // stays free for LVGL and everything else.
+}
 
-  // Feed watchdog every loop iteration to prevent WDT reset during idle
+void P4CSICamera::pipeline_task_trampoline_(void *self) {
+  static_cast<P4CSICamera *>(self)->pipeline_task_();
+}
+
+void P4CSICamera::pipeline_task_() {
+  // No-op unless this task was added to the watchdog (it isn't by default);
+  // kept so a future wdt subscription stays safe during long encode waits.
   esp_task_wdt_reset();
 
-  uint32_t now = millis();
-  bool needs_image = this->has_requested_image_();
-  bool streaming = this->stream_requesters_ != 0;
-  uint32_t interval = streaming ? this->max_update_interval_ : this->idle_update_interval_;
+  while (true) {
+    // Pacing: wait for the remaining interval unless a single-shot request
+    // is pending (those capture immediately). A notify from request_image()/
+    // start_stream() wakes the wait early, so snapshots don't sit out the
+    // 10 s idle cadence and stream starts are instant.
+    uint8_t single;
+    uint8_t stream;
+    portENTER_CRITICAL(&this->requesters_mux_);
+    single = this->single_requesters_;
+    stream = this->stream_requesters_;
+    portEXIT_CRITICAL(&this->requesters_mux_);
 
-  if (now - this->last_update_ < interval) return;
-
-  // Dequeue a frame
-  struct v4l2_buffer buf = {};
-  buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-  buf.memory = V4L2_MEMORY_MMAP;
-
-  if (ioctl(this->video_fd_, VIDIOC_DQBUF, &buf) != 0) {
-    if (errno != EAGAIN) {
-      ESP_LOGW(TAG, "VIDIOC_DQBUF failed: errno=%d", errno);
-    }
-    return;
-  }
-
-  uint8_t *frame_data = this->frame_buffers_[buf.index];
-  size_t frame_size = buf.bytesused > 0 ? buf.bytesused : this->frame_buf_size_;
-
-  // Apply software white balance (+ optional gray-world automation) and tone
-  // mapping to RGB565 data. The ISP demosaic produces a green-biased image
-  // and this board (pre-ECO5) has no hardware WB gain module, so colour is
-  // corrected here, where the result is deterministic and directly
-  // observable. The esp_ipa pipeline keeps owning gamma and the sensor AE.
-  //
-  // RGB565 layout (little-endian ESP32-P4): byte[0] = GGGB BBBB, byte[1] = RRRR RGGG
-  // so as a uint16_t: bits 15-11 = R (5), bits 10-5 = G (6), bits 4-0 = B (5).
-  {
-    if (!this->lut_ready_) {
-      this->build_lut_();
+    const uint32_t interval = stream != 0 ? this->max_update_interval_ : this->idle_update_interval_;
+    const uint32_t now = millis();
+    const uint32_t elapsed = now - (uint32_t) this->last_update_;
+    if (single == 0 && elapsed < interval) {
+      ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(interval - elapsed));
+      esp_task_wdt_reset();
+      continue;  // re-read requesters/interval: a stream may have started
     }
 
-    uint16_t *pixels = (uint16_t *)frame_data;
-    size_t num_pixels = frame_size / 2;
+    const bool needs_image = single != 0;
+    const bool streaming = stream != 0;
 
-    // Periodic histogram of the incoming luma so the logs show whether the
-    // sensor produces a dark signal or the tone curve is at fault. Frames 1-5
-    // and then every 50th: the very first frame after stream start is usually
-    // black, so a one-shot on frame 1 is misleading.
-    ++this->frame_count_;
-    if ((this->frame_count_ <= 5 || this->frame_count_ % 50 == 0) && num_pixels > 0) {
-      uint32_t buckets[16] = {};
-      uint32_t lo = 255;
-      uint32_t hi = 0;
-      uint64_t sum = 0;
-      // Per-channel sums for white-balance calibration: aim the camera at
-      // something neutral grey, then raise the WB gain of the lowest channel
-      // until the three means are equal (the log prints the suggested gains).
-      uint64_t sum_r = 0;
-      uint64_t sum_b = 0;
+    // Dequeue a frame
+    struct v4l2_buffer buf = {};
+    buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    buf.memory = V4L2_MEMORY_MMAP;
+
+    if (ioctl(this->video_fd_, VIDIOC_DQBUF, &buf) != 0) {
+      if (errno != EAGAIN) {
+        ESP_LOGW(TAG, "VIDIOC_DQBUF failed: errno=%d", errno);
+      }
+      // No frame ready yet (or all in flight): poll again shortly. The
+      // pacing clock is NOT advanced, so the scheduled cadence is kept.
+      vTaskDelay(pdMS_TO_TICKS(5));
+      continue;
+    }
+
+    uint32_t t_proc_start = millis();
+    uint8_t *frame_data = this->frame_buffers_[buf.index];
+    size_t frame_size = buf.bytesused > 0 ? buf.bytesused : this->frame_buf_size_;
+
+    // Apply software white balance (+ optional gray-world automation) and tone
+    // mapping to RGB565 data. The ISP demosaic produces a green-biased image
+    // and this board (pre-ECO5) has no hardware WB gain module, so colour is
+    // corrected here, where the result is deterministic and directly
+    // observable. The esp_ipa pipeline keeps owning gamma and the sensor AE.
+    //
+    // RGB565 layout (little-endian ESP32-P4): byte[0] = GGGB BBBB, byte[1] = RRRR RGGG
+    // so as a uint16_t: bits 15-11 = R (5), bits 10-5 = G (6), bits 4-0 = B (5).
+    {
+      // Fuse WB + tone curve into the per-channel LUTs for this frame (also
+      // picks up runtime AE/AWB/number-entity changes with zero bookkeeping).
+      this->build_channel_luts_();
+
+      uint16_t *pixels = (uint16_t *)frame_data;
+      size_t num_pixels = frame_size / 2;
+
+      // Periodic histogram of the incoming luma so the logs show whether the
+      // sensor produces a dark signal or the tone curve is at fault. Frames 1-5
+      // and then every 50th: the very first frame after stream start is usually
+      // black, so a one-shot on frame 1 is misleading.
+      ++this->frame_count_;
+      if ((this->frame_count_ <= 5 || this->frame_count_ % 50 == 0) && num_pixels > 0) {
+        uint32_t buckets[16] = {};
+        uint32_t lo = 255;
+        uint32_t hi = 0;
+        uint64_t sum = 0;
+        // Per-channel sums for white-balance calibration: aim the camera at
+        // something neutral grey, then raise the WB gain of the lowest channel
+        // until the three means are equal (the log prints the suggested gains).
+        uint64_t sum_r = 0;
+        uint64_t sum_b = 0;
+        for (size_t i = 0; i < num_pixels; i++) {
+          uint16_t px = pixels[i];
+          uint32_t r5 = (px >> 11) & 0x1F;
+          uint32_t g6 = (px >> 5) & 0x3F;      // 6-bit green is the best luma proxy
+          uint32_t b5 = px & 0x1F;
+          uint32_t r = (r5 << 3) | (r5 >> 2);  // expand to 8 bits
+          uint32_t g = (g6 << 2) | (g6 >> 4);
+          uint32_t b = (b5 << 3) | (b5 >> 2);
+          buckets[g >> 4]++;                   // 16 buckets of 16
+          if (g < lo) lo = g;
+          if (g > hi) hi = g;
+          sum += g;
+          sum_r += r;
+          sum_b += b;
+        }
+        uint32_t mean_g = (uint32_t) (sum / num_pixels);
+        uint32_t mean_r = (uint32_t) (sum_r / num_pixels);
+        uint32_t mean_b = (uint32_t) (sum_b / num_pixels);
+        ESP_LOGI(TAG, "Input luma (pre-curve): min=%u max=%u mean=%u", (unsigned) lo, (unsigned) hi,
+                 (unsigned) mean_g);
+        ESP_LOGI(TAG, "Channel means (pre-WB): r=%u g=%u b=%u", (unsigned) mean_r, (unsigned) mean_g,
+                 (unsigned) mean_b);
+        if (mean_r > 0 && mean_b > 0) {
+          ESP_LOGI(TAG, "WB hint for neutral grey: wb_r=%.2f wb_b=%.2f", mean_g / (float) mean_r,
+                   mean_g / (float) mean_b);
+        }
+        ESP_LOGD(TAG, "  histogram 16x16: %u/%u/%u/%u/%u/%u/%u/%u/%u/%u/%u/%u/%u/%u/%u/%u",
+                 (unsigned) buckets[0], (unsigned) buckets[1], (unsigned) buckets[2], (unsigned) buckets[3],
+                 (unsigned) buckets[4], (unsigned) buckets[5], (unsigned) buckets[6], (unsigned) buckets[7],
+                 (unsigned) buckets[8], (unsigned) buckets[9], (unsigned) buckets[10], (unsigned) buckets[11],
+                 (unsigned) buckets[12], (unsigned) buckets[13], (unsigned) buckets[14], (unsigned) buckets[15]);
+      }
+
+      // Raw (pre-WB, pre-curve) component sums for the gray-world AWB and
+      // software AE loops below. Kept as 5/6-bit index sums: the 8-bit
+      // expansion is linear ((x<<3)|(x>>2) = 8.25x, (x<<2)|(x>>4) = 4.0625x),
+      // so mean_8bit = mean_index * expansion factor exactly. uint32_t cannot
+      // overflow: 1928*1092 pixels * 63 < 2^32.
+      uint32_t sum_r5 = 0;
+      uint32_t sum_g6 = 0;
+      uint32_t sum_b5 = 0;
+      // Pixels with at least one saturated output channel: tells the AE loop
+      // when more gain would only blow out highlights.
+      uint32_t sat_px = 0;
+
       for (size_t i = 0; i < num_pixels; i++) {
-        uint16_t px = pixels[i];
-        uint32_t r5 = (px >> 11) & 0x1F;
-        uint32_t g6 = (px >> 5) & 0x3F;      // 6-bit green is the best luma proxy
-        uint32_t b5 = px & 0x1F;
-        uint32_t r = (r5 << 3) | (r5 >> 2);  // expand to 8 bits
-        uint32_t g = (g6 << 2) | (g6 >> 4);
-        uint32_t b = (b5 << 3) | (b5 >> 2);
-        buckets[g >> 4]++;                   // 16 buckets of 16
-        if (g < lo) lo = g;
-        if (g > hi) hi = g;
-        sum += g;
-        sum_r += r;
-        sum_b += b;
-      }
-      uint32_t mean_g = (uint32_t) (sum / num_pixels);
-      uint32_t mean_r = (uint32_t) (sum_r / num_pixels);
-      uint32_t mean_b = (uint32_t) (sum_b / num_pixels);
-      ESP_LOGI(TAG, "Input luma (pre-curve): min=%u max=%u mean=%u", (unsigned) lo, (unsigned) hi,
-               (unsigned) mean_g);
-      ESP_LOGI(TAG, "Channel means (pre-WB): r=%u g=%u b=%u", (unsigned) mean_r, (unsigned) mean_g,
-               (unsigned) mean_b);
-      if (mean_r > 0 && mean_b > 0) {
-        ESP_LOGI(TAG, "WB hint for neutral grey: wb_r=%.2f wb_b=%.2f", mean_g / (float) mean_r,
-                 mean_g / (float) mean_b);
-      }
-      ESP_LOGD(TAG, "  histogram 16x16: %u/%u/%u/%u/%u/%u/%u/%u/%u/%u/%u/%u/%u/%u/%u/%u",
-               (unsigned) buckets[0], (unsigned) buckets[1], (unsigned) buckets[2], (unsigned) buckets[3],
-               (unsigned) buckets[4], (unsigned) buckets[5], (unsigned) buckets[6], (unsigned) buckets[7],
-               (unsigned) buckets[8], (unsigned) buckets[9], (unsigned) buckets[10], (unsigned) buckets[11],
-               (unsigned) buckets[12], (unsigned) buckets[13], (unsigned) buckets[14], (unsigned) buckets[15]);
-    }
+        const uint16_t px = pixels[i];
+        const uint32_t r5 = (px >> 11) & 0x1F;  // 5 bits
+        const uint32_t g6 = (px >> 5) & 0x3F;   // 6 bits
+        const uint32_t b5 = px & 0x1F;          // 5 bits
 
-    // Software white-balance gains as /128 fixed-point multipliers. 1.0
-    // becomes 128, i.e. an exact identity, so a neutral config is free.
-    uint32_t wb_r = (uint32_t) (this->sw_wb_r_ * 128.0f + 0.5f);
-    uint32_t wb_g = (uint32_t) (this->sw_wb_g_ * 128.0f + 0.5f);
-    uint32_t wb_b = (uint32_t) (this->sw_wb_b_ * 128.0f + 0.5f);
+        sum_r5 += r5;
+        sum_g6 += g6;
+        sum_b5 += b5;
 
-    // Per-channel sums of the pre-WB 8-bit values for the gray-world AWB and
-    // software AE loops below. uint32_t cannot overflow:
-    // 1928*1092 pixels * 255 < 2^32.
-    uint32_t awb_sum_r = 0;
-    uint32_t awb_sum_g = 0;
-    uint32_t awb_sum_b = 0;
-    // Pixels with at least one saturated output channel: tells the AE loop
-    // when more gain would only blow out highlights.
-    uint32_t sat_px = 0;
+        // WB + tone curve via the fused per-channel LUTs; entries already hold
+        // the final 5/6-bit values.
+        const uint32_t r_out = this->lut_r_[r5];
+        const uint32_t g_out = this->lut_g_[g6];
+        const uint32_t b_out = this->lut_b_[b5];
 
-    for (size_t i = 0; i < num_pixels; i++) {
-      uint16_t px = pixels[i];
-      uint32_t r5 = (px >> 11) & 0x1F;  // 5 bits
-      uint32_t g6 = (px >> 5) & 0x3F;   // 6 bits
-      uint32_t b5 = px & 0x1F;          // 5 bits
-
-      // Expand to 8 bits so the LUT and gains have enough precision.
-      uint32_t r = (r5 << 3) | (r5 >> 2);
-      uint32_t g = (g6 << 2) | (g6 >> 4);
-      uint32_t b = (b5 << 3) | (b5 >> 2);
-
-      awb_sum_r += r;
-      awb_sum_g += g;
-      awb_sum_b += b;
-
-      // Software white balance (sw_wb_r/g/b, neutral at 1.0; driven by the
-      // gray-world loop below when sw_awb is on).
-      r = (r * wb_r) >> 7;
-      g = (g * wb_g) >> 7;
-      b = (b * wb_b) >> 7;
-      if (r > 255) r = 255;
-      if (g > 255) g = 255;
-      if (b > 255) b = 255;
-
-      // Tone mapping (gamma / gain / black lift), then back to 5/6 bits.
-      r5 = this->apply_lut_((uint8_t) r) >> 3;
-      g6 = this->apply_lut_((uint8_t) g) >> 2;
-      b5 = this->apply_lut_((uint8_t) b) >> 3;
-
-      pixels[i] = (uint16_t) ((r5 << 11) | (g6 << 5) | b5);
-      if (r5 == 31 || g6 == 63 || b5 == 31) {
-        sat_px++;
-      }
-    }
-
-    // Gray-world auto white balance and software auto exposure, both driven
-    // by the means of the just-measured (pre-WB, pre-curve) frame and both
-    // deliberately sluggish so lighting steps don't pump the image.
-    //
-    // AWB assumes the scene average is neutral and steers each channel's
-    // gain until its mean matches the overall mean. 2% deadband; frozen on
-    // very dark or blown-out frames where the means are noise.
-    //
-    // AE trims the software gain (LUT) until the mean luma matches the AE
-    // target number. This is what makes "Camera AE Target" actually work:
-    // the sensor-side AE-target register path has no visible effect on this
-    // board (see set_ae_lock_runtime), so brightness is enforced here. Green
-    // is measured pre-curve, where the LUT gain maps linearly, so the IIR
-    // converges regardless of gamma.
-    const bool sw_ae_active = !this->ae_lock_;
-    if ((this->sw_awb_ || sw_ae_active) && num_pixels > 0) {
-      const float mean_r = (float) awb_sum_r / (float) num_pixels;
-      const float mean_g = (float) awb_sum_g / (float) num_pixels;
-      const float mean_b = (float) awb_sum_b / (float) num_pixels;
-
-      if (this->sw_awb_ && mean_g >= 24.0f && mean_g <= 240.0f && mean_r > 0.0f && mean_b > 0.0f) {
-        const float reference = (mean_r + mean_g + mean_b) / 3.0f;
-        this->awb_step_(reference / mean_r, &this->sw_wb_r_);
-        this->awb_step_(reference / mean_g, &this->sw_wb_g_);
-        this->awb_step_(reference / mean_b, &this->sw_wb_b_);
-
-        if (this->frame_count_ % 50 == 0) {
-          ESP_LOGI(TAG, "AWB gains: r=%.3f g=%.3f b=%.3f (channel means r=%.0f g=%.0f b=%.0f)",
-                   this->sw_wb_r_, this->sw_wb_g_, this->sw_wb_b_, mean_r, mean_g, mean_b);
+        pixels[i] = (uint16_t) ((r_out << 11) | (g_out << 5) | b_out);
+        if (r_out == 31 || g_out == 63 || b_out == 31) {
+          sat_px++;
         }
       }
 
-      if (sw_ae_active && mean_g > 3.0f) {
-        // The measurement is pre-curve (raw), so the target maps to an
-        // absolute gain: final mean luma ~= raw mean x average WB gain x
-        // sw_gain. Steer sw_gain toward target / (raw x WB avg) - a true
-        // fixed point. (Scaling the current gain by the error instead has
-        // none: the raw measurement never responds to the gain, so the gain
-        // just ramps into a clamp - one direction ends pitch dark, the
-        // other clipped white.) IIR step = 25% of the remaining error;
-        // the 2% deadband keeps sensor noise from churning the LUT once
-        // converged.
-        const float target = (float) this->ae_target_;
-        const float wb_avg = (this->sw_wb_r_ + this->sw_wb_g_ + this->sw_wb_b_) / 3.0f;
-        float desired = target / (mean_g * wb_avg);
-        // Already clipping highlights: hold gain instead of brightening.
-        const bool clipped = sat_px > num_pixels / 32;  // >3% saturated
-        if (clipped && desired > this->sw_gain_) {
-          desired = this->sw_gain_;
-        }
-        if (desired < 0.25f) {
-          desired = 0.25f;
-        } else if (desired > 4.0f) {
-          desired = 4.0f;
-        }
-        if (fabsf(desired - this->sw_gain_) > 0.02f) {
-          this->sw_gain_ += 0.25f * (desired - this->sw_gain_);
-          this->lut_ready_ = false;  // rebuilt at the start of the next frame
+      // Gray-world auto white balance and software auto exposure, both driven
+      // by the means of the just-measured (pre-WB, pre-curve) frame and both
+      // deliberately sluggish so lighting steps don't pump the image.
+      //
+      // AWB assumes the scene average is neutral and steers each channel's
+      // gain until its mean matches the overall mean. 2% deadband; frozen on
+      // very dark or blown-out frames where the means are noise.
+      //
+      // AE trims the software gain (LUT) until the mean luma matches the AE
+      // target number. This is what makes "Camera AE Target" actually work:
+      // the sensor-side AE-target register path has no visible effect on this
+      // board (see set_ae_lock_runtime), so brightness is enforced here. Green
+      // is measured pre-curve, where the LUT gain maps linearly, so the IIR
+      // converges regardless of gamma.
+      const bool sw_ae_active = !this->ae_lock_;
+      if ((this->sw_awb_ || sw_ae_active) && num_pixels > 0) {
+        // Convert the 5/6-bit index means to 8-bit means (linear expansion,
+        // see the sums comment above).
+        const float mean_r = (float) sum_r5 * 8.25f / (float) num_pixels;
+        const float mean_g = (float) sum_g6 * 4.0625f / (float) num_pixels;
+        const float mean_b = (float) sum_b5 * 8.25f / (float) num_pixels;
+
+        if (this->sw_awb_ && mean_g >= 24.0f && mean_g <= 240.0f && mean_r > 0.0f && mean_b > 0.0f) {
+          const float reference = (mean_r + mean_g + mean_b) / 3.0f;
+          this->awb_step_(reference / mean_r, &this->sw_wb_r_);
+          this->awb_step_(reference / mean_g, &this->sw_wb_g_);
+          this->awb_step_(reference / mean_b, &this->sw_wb_b_);
+
+          if (this->frame_count_ % 50 == 0) {
+            ESP_LOGI(TAG, "AWB gains: r=%.3f g=%.3f b=%.3f (channel means r=%.0f g=%.0f b=%.0f)",
+                     this->sw_wb_r_, this->sw_wb_g_, this->sw_wb_b_, mean_r, mean_g, mean_b);
+          }
         }
 
-        if (this->frame_count_ % 50 == 0) {
-          ESP_LOGI(TAG, "AE: raw luma %.0f -> target %.0f (sw_gain %.3f%s)", mean_g, target,
-                   this->sw_gain_, clipped ? ", highlights clipped" : "");
+        if (sw_ae_active && mean_g > 3.0f) {
+          // The measurement is pre-curve (raw), so the target maps to an
+          // absolute gain: final mean luma ~= raw mean x average WB gain x
+          // sw_gain. Steer sw_gain toward target / (raw x WB avg) - a true
+          // fixed point. (Scaling the current gain by the error instead has
+          // none: the raw measurement never responds to the gain, so the gain
+          // just ramps into a clamp - one direction ends pitch dark, the
+          // other clipped white.) IIR step = 25% of the remaining error;
+          // the 2% deadband keeps sensor noise from churning the LUT once
+          // converged.
+          const float target = (float) this->ae_target_;
+          const float wb_avg = (this->sw_wb_r_ + this->sw_wb_g_ + this->sw_wb_b_) / 3.0f;
+          float desired = target / (mean_g * wb_avg);
+          // Already clipping highlights: hold gain instead of brightening.
+          const bool clipped = sat_px > num_pixels / 32;  // >3% saturated
+          if (clipped && desired > this->sw_gain_) {
+            desired = this->sw_gain_;
+          }
+          if (desired < 0.25f) {
+            desired = 0.25f;
+          } else if (desired > 4.0f) {
+            desired = 4.0f;
+          }
+          if (fabsf(desired - this->sw_gain_) > 0.02f) {
+            this->sw_gain_ += 0.25f * (desired - this->sw_gain_);
+            // Applied by the unconditional LUT rebuild on the next frame.
+          }
+
+          if (this->frame_count_ % 50 == 0) {
+            ESP_LOGI(TAG, "AE: raw luma %.0f -> target %.0f (sw_gain %.3f%s)", mean_g, target,
+                     this->sw_gain_, clipped ? ", highlights clipped" : "");
+          }
+        }
+      }
+
+      // Software vertical flip (swap rows top-to-bottom)
+      if (this->vertical_flip_) {
+        uint16_t *row_buf = (uint16_t *) this->flip_row_buf_;
+        for (int y = 0; y < this->frame_height_ / 2; y++) {
+          uint16_t *top = pixels + y * this->frame_width_;
+          uint16_t *bot = pixels + (this->frame_height_ - 1 - y) * this->frame_width_;
+          memcpy(row_buf, top, this->frame_width_ * 2);
+          memcpy(top, bot, this->frame_width_ * 2);
+          memcpy(bot, row_buf, this->frame_width_ * 2);
+        }
+      }
+
+      // Software horizontal flip (mirror each row)
+      if (this->horizontal_flip_) {
+        for (int y = 0; y < this->frame_height_; y++) {
+          uint16_t *row = pixels + y * this->frame_width_;
+          for (int x = 0; x < this->frame_width_ / 2; x++) {
+            uint16_t tmp = row[x];
+            row[x] = row[this->frame_width_ - 1 - x];
+            row[this->frame_width_ - 1 - x] = tmp;
+          }
         }
       }
     }
+    const uint32_t t_proc_end = millis();
 
-    // Software vertical flip (swap rows top-to-bottom)
-    if (this->vertical_flip_) {
-      uint16_t *row_buf = (uint16_t *)alloca(this->frame_width_ * 2);
-      for (int y = 0; y < this->frame_height_ / 2; y++) {
-        uint16_t *top = pixels + y * this->frame_width_;
-        uint16_t *bot = pixels + (this->frame_height_ - 1 - y) * this->frame_width_;
-        memcpy(row_buf, top, this->frame_width_ * 2);
-        memcpy(top, bot, this->frame_width_ * 2);
-        memcpy(bot, row_buf, this->frame_width_ * 2);
+    // Feed the watchdog before heavy encode operation
+    esp_task_wdt_reset();
+
+    // Encode into a free JPEG slot. If every slot is still owned by a slow
+    // reader, drop this frame rather than overwrite bytes being transmitted:
+    // readers always get complete, untorn JPEGs, and the cadence recovers on
+    // the next tick.
+    JpegSlot *slot = this->acquire_jpeg_slot_();
+    if (slot == nullptr) {
+      ESP_LOGD(TAG, "All JPEG slots in flight, dropping frame");
+      if (ioctl(this->video_fd_, VIDIOC_QBUF, &buf) != 0) {
+        ESP_LOGW(TAG, "VIDIOC_QBUF failed");
       }
+      this->last_update_ = millis();
+      // Never `return` here: this is a task function - returning would end the
+      // task. Pacing resumes on the next iteration (immediately if a
+      // single-shot is still pending).
+      vTaskDelay(pdMS_TO_TICKS(20));
+      continue;
     }
 
-    // Software horizontal flip (mirror each row)
-    if (this->horizontal_flip_) {
-      for (int y = 0; y < this->frame_height_; y++) {
-        uint16_t *row = pixels + y * this->frame_width_;
-        for (int x = 0; x < this->frame_width_ / 2; x++) {
-          uint16_t tmp = row[x];
-          row[x] = row[this->frame_width_ - 1 - x];
-          row[this->frame_width_ - 1 - x] = tmp;
-        }
-      }
-    }
-  }
+    // Hardware JPEG encode (DMA): V4L2 buffer in, slot out.
+    jpeg_encode_cfg_t enc_cfg = {};
+    enc_cfg.src_type = JPEG_ENCODE_IN_FORMAT_RGB565;
+    enc_cfg.sub_sample = JPEG_DOWN_SAMPLING_YUV420;
+    enc_cfg.image_quality = this->jpeg_quality_;
+    enc_cfg.width = this->frame_width_;
+    enc_cfg.height = this->frame_height_;
 
-  // Feed the watchdog before heavy encode operation
-  esp_task_wdt_reset();
+    uint32_t jpeg_size = 0;
+    esp_err_t err = jpeg_encoder_process(this->jpeg_handle_, &enc_cfg,
+                                         frame_data, frame_size,
+                                         slot->data, slot->cap, &jpeg_size);
+    const uint32_t t_enc_end = millis();
 
-  // Encode into a free JPEG slot. If every slot is still owned by a slow
-  // reader, drop this frame rather than overwrite bytes being transmitted:
-  // readers always get complete, untorn JPEGs, and the cadence recovers on
-  // the next tick.
-  JpegSlot *slot = this->acquire_jpeg_slot_();
-  if (slot == nullptr) {
-    ESP_LOGD(TAG, "All JPEG slots in flight, dropping frame");
+    // Return the V4L2 buffer after encoding
     if (ioctl(this->video_fd_, VIDIOC_QBUF, &buf) != 0) {
       ESP_LOGW(TAG, "VIDIOC_QBUF failed");
     }
-    this->last_update_ = now;
-    return;
-  }
 
-  // Hardware JPEG encode (DMA): V4L2 buffer in, slot out.
-  jpeg_encode_cfg_t enc_cfg = {};
-  enc_cfg.src_type = JPEG_ENCODE_IN_FORMAT_RGB565;
-  enc_cfg.sub_sample = JPEG_DOWN_SAMPLING_YUV420;
-  enc_cfg.image_quality = this->jpeg_quality_;
-  enc_cfg.width = this->frame_width_;
-  enc_cfg.height = this->frame_height_;
-
-  uint32_t jpeg_size = 0;
-  esp_err_t err = jpeg_encoder_process(this->jpeg_handle_, &enc_cfg,
-                                       frame_data, frame_size,
-                                       slot->data, slot->cap, &jpeg_size);
-
-  // Return the V4L2 buffer after encoding
-  if (ioctl(this->video_fd_, VIDIOC_QBUF, &buf) != 0) {
-    ESP_LOGW(TAG, "VIDIOC_QBUF failed");
-  }
-
-  if (err != ESP_OK) {
-    ESP_LOGW(TAG, "JPEG encode failed: %s", esp_err_to_name(err));
-    return;
-  }
-
-  this->last_update_ = now;
-
-  ESP_LOGD(TAG, "Frame: %dx%d, JPEG: %d bytes", this->frame_width_, this->frame_height_, jpeg_size);
-
-  if (needs_image || streaming) {
-    uint8_t requesters = this->single_requesters_ | this->stream_requesters_;
-    this->single_requesters_ = 0;
-
-    // The image adds a reference on the slot's lease; the slot becomes free
-    // again only when its last reader releases the image.
-    auto image = std::make_shared<P4CSICameraImage>(slot->data, (size_t) jpeg_size, requesters,
-                                                    slot->lease);
-    this->current_image_ = image;
-    this->new_image_callback_.call(image);
-    for (auto *listener : this->listeners_) {
-      listener->on_camera_image(image);
+    if (err != ESP_OK) {
+      ESP_LOGW(TAG, "JPEG encode failed: %s", esp_err_to_name(err));
+      // single_requesters_ is deliberately NOT cleared on failure: the
+      // requester's snapshot is retried on the next pacing tick.
+      vTaskDelay(pdMS_TO_TICKS(5));
+      continue;
     }
-    this->current_image_.reset();
+
+    this->last_update_ = millis();
+
+    ESP_LOGD(TAG, "Frame: %dx%d, JPEG: %u bytes", this->frame_width_, this->frame_height_,
+             (unsigned) jpeg_size);
+    if (this->frame_count_ % 50 == 0) {
+      ESP_LOGI(TAG, "Pipeline: proc=%lums enc=%lums", (unsigned long) (t_proc_end - t_proc_start),
+               (unsigned long) (t_enc_end - t_proc_end));
+    }
+
+    if (needs_image || streaming) {
+      // Consume exactly the single-shot bits captured at the top of this
+      // iteration; bits that arrived meanwhile stay pending for the next
+      // frame.
+      portENTER_CRITICAL(&this->requesters_mux_);
+      this->single_requesters_ &= ~single;
+      portEXIT_CRITICAL(&this->requesters_mux_);
+      const uint8_t requesters = single | stream;
+
+      // The image adds a reference on the slot's lease; the slot becomes free
+      // again only when its last reader releases the image.
+      auto image = std::make_shared<P4CSICameraImage>(slot->data, (size_t) jpeg_size, requesters,
+                                                      slot->lease);
+      this->current_image_ = image;
+      this->new_image_callback_.call(image);
+      for (auto *listener : this->listeners_) {
+        listener->on_camera_image(image);
+      }
+      this->current_image_.reset();
+    }
   }
 }
 
@@ -863,19 +951,34 @@ void P4CSICamera::dump_config() {
   ESP_LOGCONFIG(TAG, "ESP32-P4 CSI Camera (OV02C10):");
   ESP_LOGCONFIG(TAG, "  Resolution: %dx%d", this->frame_width_, this->frame_height_);
   ESP_LOGCONFIG(TAG, "  Data Lanes: %d", this->data_lanes_);
-  ESP_LOGCONFIG(TAG, "  Max Update Interval: %d ms", this->max_update_interval_);
+  ESP_LOGCONFIG(TAG, "  Max Update Interval: %u ms", (unsigned) this->max_update_interval_);
   ESP_LOGCONFIG(TAG, "  Initialized: %s", this->initialized_ ? "YES" : "NO");
 }
 
-// Camera interface
+// Camera interface. These run on the API/loop task while the pipeline task
+// consumes the requesters, so the byte read-modify-writes are mux-guarded.
+// The notify wakes the pipeline task out of its pacing wait so streams start
+// and snapshots capture immediately instead of at the next cadence tick.
 void P4CSICamera::start_stream(camera::CameraRequester requester) {
+  portENTER_CRITICAL(&this->requesters_mux_);
   this->stream_requesters_ |= (1 << (uint8_t)requester);
+  portEXIT_CRITICAL(&this->requesters_mux_);
+  if (this->pipeline_task_handle_ != nullptr) {
+    xTaskNotifyGive(this->pipeline_task_handle_);
+  }
 }
 void P4CSICamera::stop_stream(camera::CameraRequester requester) {
+  portENTER_CRITICAL(&this->requesters_mux_);
   this->stream_requesters_ &= ~(1 << (uint8_t)requester);
+  portEXIT_CRITICAL(&this->requesters_mux_);
 }
 void P4CSICamera::request_image(camera::CameraRequester requester) {
+  portENTER_CRITICAL(&this->requesters_mux_);
   this->single_requesters_ |= (1 << (uint8_t)requester);
+  portEXIT_CRITICAL(&this->requesters_mux_);
+  if (this->pipeline_task_handle_ != nullptr) {
+    xTaskNotifyGive(this->pipeline_task_handle_);
+  }
 }
 void P4CSICamera::add_listener(camera::CameraListener *listener) {
   this->listeners_.push_back(listener);

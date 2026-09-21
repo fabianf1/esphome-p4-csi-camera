@@ -36,6 +36,7 @@ CONF_SW_WB_G = "sw_wb_g"
 CONF_SW_WB_B = "sw_wb_b"
 CONF_SW_AWB = "sw_awb"
 CONF_AE_LOCK = "ae_lock"
+CONF_DONT_INIT_LDO = "dont_init_ldo"
 
 p4_csi_camera_ns = cg.esphome_ns.namespace("p4_csi_camera")
 P4CSICamera = p4_csi_camera_ns.class_(
@@ -106,6 +107,14 @@ CONFIG_SCHEMA = (
             # AE-target register write is best-effort only - it has no
             # visible effect on rev1.3 boards.
             cv.Optional(CONF_AE_LOCK, default=False): cv.boolean,
+            # Set true when the YAML declares an esp_ldo channel for the MIPI
+            # PHY (mandatory with a mipi_dsi display): both the DSI and CSI
+            # PHYs run from LDO channel 3, and the esp_ldo component must be
+            # its single owner - esp_video's own LDO init would otherwise
+            # fail to acquire the already-owned channel. Leave false (the
+            # default) when no display is configured; then esp_video powers
+            # the PHY itself and no esp_ldo entry is needed.
+            cv.Optional(CONF_DONT_INIT_LDO, default=False): cv.boolean,
         }
     )
     .extend(cv.COMPONENT_SCHEMA)
@@ -144,6 +153,7 @@ async def to_code(config):
     cg.add(var.set_sw_wb_b(config[CONF_SW_WB_B]))
     cg.add(var.set_sw_awb(config[CONF_SW_AWB]))
     cg.add(var.set_ae_lock(config[CONF_AE_LOCK]))
+    cg.add(var.set_dont_init_ldo(config[CONF_DONT_INIT_LDO]))
 
     cg.add_define("USE_P4_CSI_CAMERA")
 

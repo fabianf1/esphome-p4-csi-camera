@@ -10,6 +10,7 @@
 #include <vector>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
+#include <freertos/task.h>
 
 #include "driver/jpeg_encode.h"
 
@@ -77,23 +78,15 @@ class P4CSICamera : public camera::Camera {
   // ISP colour-module brightness. 0 is neutral; positive brightens.
   void set_isp_brightness(int brightness) { this->isp_brightness_ = brightness; }
 
-  // Software tone mapping applied to every frame (see p4_csi_camera.cpp).
+  // Software tone mapping applied per frame (see p4_csi_camera.cpp).
   // The esp_ipa pipeline drives the ISP gamma/contrast, so these stay neutral
   // (1.0/1.0/0) unless you deliberately want a software curve on top.
   // sw_gamma < 1.0 lifts the midtones; 1.0 is a straight line. sw_gain scales
-  // the whole range, sw_black adds a flat lift.
-  void set_sw_gamma(float gamma) {
-    this->sw_gamma_ = gamma;
-    this->lut_ready_ = false;
-  }
-  void set_sw_gain(float gain) {
-    this->sw_gain_ = gain;
-    this->lut_ready_ = false;
-  }
-  void set_sw_black(int black) {
-    this->sw_black_ = black;
-    this->lut_ready_ = false;
-  }
+  // the whole range, sw_black adds a flat lift. While AE is unlocked the
+  // software AE loop retunes sw_gain toward the AE target.
+  void set_sw_gamma(float gamma) { this->sw_gamma_ = gamma; }
+  void set_sw_gain(float gain) { this->sw_gain_ = gain; }
+  void set_sw_black(int black) { this->sw_black_ = black; }
 
   // Software white-balance gains applied per frame, 1.0 is neutral. The
   // hardware WB module (WBG) needs an ECO5 chip, so on this board colour is
@@ -105,6 +98,11 @@ class P4CSICamera : public camera::Camera {
   // Gray-world software auto white balance (see loop()). Boot-time value;
   // use the "Camera Auto White Balance" switch to toggle at runtime.
   void set_sw_awb(bool awb) { this->sw_awb_ = awb; }
+  // Set when an esp_ldo channel in YAML powers the MIPI PHY (required when
+  // a mipi_dsi display shares the chip): esp_video would otherwise acquire
+  // LDO channel 3 itself and fail because the YAML component already owns
+  // it. The YAML channel powers both DSI and CSI.
+  void set_dont_init_ldo(bool dont_init) { this->dont_init_ldo_ = dont_init; }
   // Boot-time AGC lock. Locked = exposure frozen (software gain hold + the
   // sensor-side AGC off); unlocked = the software AE loop follows the AE
   // target number.
@@ -132,6 +130,9 @@ class P4CSICamera : public camera::Camera {
   float get_sw_wb_g() const { return this->sw_wb_g_; }
   float get_sw_wb_b() const { return this->sw_wb_b_; }
   bool get_sw_awb() const { return this->sw_awb_; }
+  // Live pipeline state, readable from lambdas (e.g. LVGL test UI).
+  float get_sw_gain() const { return this->sw_gain_; }
+  uint32_t get_frame_count() const { return this->frame_count_; }
   bool get_ae_lock() const { return this->ae_lock_; }
   int get_ae_target() const { return this->ae_target_; }
 
@@ -178,8 +179,9 @@ class P4CSICamera : public camera::Camera {
   void apply_isp_gamma_();
   void apply_isp_brightness_();
 
-  // Software tone mapping. A 256-entry LUT is built whenever a parameter
-  // changes and applied per pixel in loop(). Deterministic, unlike the ISP.
+  // Software tone mapping + white balance, fused into three tiny per-channel
+  // LUTs (indexed by the raw 5/6-bit RGB565 component values) and applied in
+  // one pass in the pipeline task. Deterministic, unlike the ISP.
   float sw_gamma_{0.55f};
   float sw_gain_{1.0f};
   int sw_black_{0};
@@ -190,6 +192,9 @@ class P4CSICamera : public camera::Camera {
   float sw_wb_g_{1.0f};
   float sw_wb_b_{1.0f};
   bool sw_awb_{false};
+  // See set_dont_init_ldo. Default false: esp_video powers the MIPI PHY
+  // itself, which is correct when no YAML esp_ldo channel exists.
+  bool dont_init_ldo_{false};
   // Boot-time AGC lock. Unlocked (default): the software AE loop in loop()
   // enforces the AE target number by trimming the software gain. Locked:
   // exposure is frozen (software gain hold + sensor-side AGC disabled).
@@ -198,12 +203,16 @@ class P4CSICamera : public camera::Camera {
   // Written to the sensor AE-target register (clamped to its 2-128 range) on
   // a best-effort basis and enforced in software while unlocked.
   int ae_target_{100};
-  uint8_t lut_[256]{};
-  bool lut_ready_{false};
+  // Fused per-channel LUTs: index = raw RGB565 component, entry = final
+  // 5/6-bit output after WB gain + tone curve. Rebuilt every frame by the
+  // pipeline task (128 entries, negligible) so runtime WB/AE changes and
+  // YAML values apply without any dirty-flag bookkeeping.
+  uint8_t lut_r_[32]{};
+  uint8_t lut_g_[64]{};
+  uint8_t lut_b_[32]{};
   uint32_t frame_count_{0};
 
-  void build_lut_();
-  inline uint8_t apply_lut_(uint8_t value) const { return this->lut_[value]; }
+  void build_channel_luts_();
   // Single-channel gray-world AWB update (see loop()).
   void awb_step_(float target, float *gain);
 
@@ -233,6 +242,21 @@ class P4CSICamera : public camera::Camera {
   uint8_t single_requesters_{0};
   uint8_t stream_requesters_{0};
   uint64_t last_update_{0};
+
+  // The whole frame pipeline (dequeue -> WB/tone -> flips -> JPEG encode ->
+  // publish) runs in this dedicated task, NOT in loop(): loopTask is where
+  // LVGL renders (LvglComponent::loop calls lv_timer_handler), and a frame's
+  // ~100+ ms of work there stalled the display whenever the camera streamed.
+  // Pinned to core 0 (loopTask owns core 1) at priority 2 - above the idle
+  // loop, below the network tasks.
+  static void pipeline_task_trampoline_(void *self);
+  void pipeline_task_();
+  TaskHandle_t pipeline_task_handle_{nullptr};
+  // Guards single_/stream_requesters_ between the pipeline task (reads and
+  // consumes) and the API/loop task (sets bits on client actions).
+  portMUX_TYPE requesters_mux_ = portMUX_INITIALIZER_UNLOCKED;
+  // Scratch row buffer for the software vertical flip (one frame row).
+  uint8_t *flip_row_buf_{nullptr};
 
   // Callbacks
   CallbackManager<void(std::shared_ptr<camera::CameraImage>)> new_image_callback_{};
