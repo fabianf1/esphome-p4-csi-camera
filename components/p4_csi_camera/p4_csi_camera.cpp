@@ -660,8 +660,14 @@ void P4CSICamera::pipeline_task_() {
     const uint32_t interval = stream != 0 ? this->max_update_interval_ : this->idle_update_interval_;
     const uint32_t now = millis();
     const uint32_t elapsed = now - (uint32_t) this->last_update_;
-    if (single == 0 && elapsed < interval) {
-      ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(interval - elapsed));
+    // Fixed-rate pacing: aim to PUBLISH at last_update_ + interval. The
+    // previous cycle's measured duration (last_work_ms_) is the work
+    // estimate, so the wait is shortened by it - a fixed-delay wait here
+    // would add the whole processing time on top of the interval (observed
+    // as ~860 ms cadence at a 500 ms setting).
+    const uint32_t reserve = elapsed + this->last_work_ms_;
+    if (single == 0 && reserve < interval) {
+      ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(interval - reserve));
       continue;  // re-read requesters/interval: a stream may have started
     }
 
@@ -703,86 +709,112 @@ void P4CSICamera::pipeline_task_() {
       uint16_t *pixels = (uint16_t *)frame_data;
       size_t num_pixels = frame_size / 2;
 
-      // Periodic histogram of the incoming luma so the logs show whether the
-      // sensor produces a dark signal or the tone curve is at fault. Frames 1-5
-      // and then every 50th: the very first frame after stream start is usually
-      // black, so a one-shot on frame 1 is misleading.
       ++this->frame_count_;
-      if ((this->frame_count_ <= 5 || this->frame_count_ % 50 == 0) && num_pixels > 0) {
-        uint32_t buckets[16] = {};
-        uint32_t lo = 255;
-        uint32_t hi = 0;
-        uint64_t sum = 0;
-        // Per-channel sums for white-balance calibration: aim the camera at
-        // something neutral grey, then raise the WB gain of the lowest channel
-        // until the three means are equal (the log prints the suggested gains).
-        uint64_t sum_r = 0;
-        uint64_t sum_b = 0;
-        for (size_t i = 0; i < num_pixels; i++) {
-          uint16_t px = pixels[i];
-          uint32_t r5 = (px >> 11) & 0x1F;
-          uint32_t g6 = (px >> 5) & 0x3F;      // 6-bit green is the best luma proxy
-          uint32_t b5 = px & 0x1F;
-          uint32_t r = (r5 << 3) | (r5 >> 2);  // expand to 8 bits
-          uint32_t g = (g6 << 2) | (g6 >> 4);
-          uint32_t b = (b5 << 3) | (b5 >> 2);
-          buckets[g >> 4]++;                   // 16 buckets of 16
-          if (g < lo) lo = g;
-          if (g > hi) hi = g;
-          sum += g;
-          sum_r += r;
-          sum_b += b;
-        }
-        uint32_t mean_g = (uint32_t) (sum / num_pixels);
-        uint32_t mean_r = (uint32_t) (sum_r / num_pixels);
-        uint32_t mean_b = (uint32_t) (sum_b / num_pixels);
-        ESP_LOGI(TAG, "Input luma (pre-curve): min=%u max=%u mean=%u", (unsigned) lo, (unsigned) hi,
-                 (unsigned) mean_g);
-        ESP_LOGI(TAG, "Channel means (pre-WB): r=%u g=%u b=%u", (unsigned) mean_r, (unsigned) mean_g,
-                 (unsigned) mean_b);
-        if (mean_r > 0 && mean_b > 0) {
-          ESP_LOGI(TAG, "WB hint for neutral grey: wb_r=%.2f wb_b=%.2f", mean_g / (float) mean_r,
-                   mean_g / (float) mean_b);
-        }
-        ESP_LOGD(TAG, "  histogram 16x16: %u/%u/%u/%u/%u/%u/%u/%u/%u/%u/%u/%u/%u/%u/%u/%u",
-                 (unsigned) buckets[0], (unsigned) buckets[1], (unsigned) buckets[2], (unsigned) buckets[3],
-                 (unsigned) buckets[4], (unsigned) buckets[5], (unsigned) buckets[6], (unsigned) buckets[7],
-                 (unsigned) buckets[8], (unsigned) buckets[9], (unsigned) buckets[10], (unsigned) buckets[11],
-                 (unsigned) buckets[12], (unsigned) buckets[13], (unsigned) buckets[14], (unsigned) buckets[15]);
-      }
 
-      // Raw (pre-WB, pre-curve) component sums for the gray-world AWB and
-      // software AE loops below. Kept as 5/6-bit index sums: the 8-bit
-      // expansion is linear ((x<<3)|(x>>2) = 8.25x, (x<<2)|(x>>4) = 4.0625x),
-      // so mean_8bit = mean_index * expansion factor exactly. uint32_t cannot
-      // overflow: 1928*1092 pixels * 63 < 2^32.
+      // Raw (pre-WB, pre-curve) statistics for the AE/AWB loops and the
+      // periodic log lines, accumulated inside the single processing pass
+      // (a separate stats sweep cost a second full PSRAM frame walk and a
+      // ~1.2 s stall on every 50th frame). Sums are kept as 5/6-bit index
+      // sums: the 8-bit expansion is linear ((x<<3)|(x>>2) = 8.25x,
+      // (x<<2)|(x>>4) = 4.0625x), so mean_8bit = mean_index * factor
+      // exactly. uint32_t cannot overflow: 1928*1092 pixels * 63 < 2^32.
       uint32_t sum_r5 = 0;
       uint32_t sum_g6 = 0;
       uint32_t sum_b5 = 0;
       // Pixels with at least one saturated output channel: tells the AE loop
       // when more gain would only blow out highlights.
       uint32_t sat_px = 0;
+      // Min/max of the raw green index and a 16-bucket histogram of it.
+      uint32_t lo_idx = 63;
+      uint32_t hi_idx = 0;
+      uint32_t buckets[16] = {};
 
-      for (size_t i = 0; i < num_pixels; i++) {
-        const uint16_t px = pixels[i];
-        const uint32_t r5 = (px >> 11) & 0x1F;  // 5 bits
-        const uint32_t g6 = (px >> 5) & 0x3F;   // 6 bits
-        const uint32_t b5 = px & 0x1F;          // 5 bits
+      // Two RGB565 pixels per 32-bit load/store. The pass is memory-bound
+      // (4 MB PSRAM read-modify-write under the DSI framebuffer's DMA
+      // traffic), and halving the number of memory operations is the
+      // cheapest large win. Little-endian layout: the LOW halfword is the
+      // first pixel in memory.
+      uint32_t *px32 = (uint32_t *) pixels;
+      const size_t num_pairs = num_pixels / 2;
+      for (size_t p = 0; p < num_pairs; p++) {
+        const uint32_t t = px32[p];
 
+        const uint32_t r5a = (t >> 11) & 0x1F;
+        const uint32_t g6a = (t >> 5) & 0x3F;
+        const uint32_t b5a = t & 0x1F;
+        const uint32_t r5b = (t >> 27) & 0x1F;
+        const uint32_t g6b = (t >> 21) & 0x3F;
+        const uint32_t b5b = (t >> 16) & 0x1F;
+
+        sum_r5 += r5a + r5b;
+        sum_g6 += g6a + g6b;
+        sum_b5 += b5a + b5b;
+        buckets[g6a >> 2]++;
+        buckets[g6b >> 2]++;
+        if (g6a < lo_idx) lo_idx = g6a;
+        if (g6a > hi_idx) hi_idx = g6a;
+        if (g6b < lo_idx) lo_idx = g6b;
+        if (g6b > hi_idx) hi_idx = g6b;
+
+        // WB + tone curve via the fused per-channel LUTs; entries already
+        // hold the final 5/6-bit values.
+        const uint32_t ra = this->lut_r_[r5a];
+        const uint32_t ga = this->lut_g_[g6a];
+        const uint32_t ba = this->lut_b_[b5a];
+        const uint32_t rb = this->lut_r_[r5b];
+        const uint32_t gb = this->lut_g_[g6b];
+        const uint32_t bb = this->lut_b_[b5b];
+
+        if (ra == 31 || ga == 63 || ba == 31 || rb == 31 || gb == 63 || bb == 31) {
+          sat_px++;
+        }
+
+        px32[p] = ((rb << 11) | (gb << 5) | bb) << 16 | ((ra << 11) | (ga << 5) | ba);
+      }
+      // Odd tail (frame sizes here are even; kept for safety).
+      if (num_pixels & 1) {
+        const uint16_t px = pixels[num_pixels - 1];
+        const uint32_t r5 = (px >> 11) & 0x1F;
+        const uint32_t g6 = (px >> 5) & 0x3F;
+        const uint32_t b5 = px & 0x1F;
         sum_r5 += r5;
         sum_g6 += g6;
         sum_b5 += b5;
-
-        // WB + tone curve via the fused per-channel LUTs; entries already hold
-        // the final 5/6-bit values.
-        const uint32_t r_out = this->lut_r_[r5];
-        const uint32_t g_out = this->lut_g_[g6];
-        const uint32_t b_out = this->lut_b_[b5];
-
-        pixels[i] = (uint16_t) ((r_out << 11) | (g_out << 5) | b_out);
-        if (r_out == 31 || g_out == 63 || b_out == 31) {
+        buckets[g6 >> 2]++;
+        if (g6 < lo_idx) lo_idx = g6;
+        if (g6 > hi_idx) hi_idx = g6;
+        const uint32_t r = this->lut_r_[r5];
+        const uint32_t g = this->lut_g_[g6];
+        const uint32_t b = this->lut_b_[b5];
+        if (r == 31 || g == 63 || b == 31) {
           sat_px++;
         }
+        pixels[num_pixels - 1] = (uint16_t) ((r << 11) | (g << 5) | b);
+      }
+
+      // Periodic stats logging (frames 1-5, then every 50th; the very first
+      // frame after stream start is usually black, so a one-shot on frame 1
+      // would be misleading). Everything below comes from the counters the
+      // pass already accumulated - no extra frame walk.
+      if ((this->frame_count_ <= 5 || this->frame_count_ % 50 == 0) && num_pixels > 0) {
+        const float n = (float) num_pixels;
+        const float mean_r = (float) sum_r5 * 8.25f / n;
+        const float mean_g = (float) sum_g6 * 4.0625f / n;
+        const float mean_b = (float) sum_b5 * 8.25f / n;
+        ESP_LOGI(TAG, "Input luma (pre-curve): min=%u max=%u mean=%u",
+                 (unsigned) (lo_idx * 4.0625f + 0.5f), (unsigned) (hi_idx * 4.0625f + 0.5f),
+                 (unsigned) (mean_g + 0.5f));
+        ESP_LOGI(TAG, "Channel means (pre-WB): r=%u g=%u b=%u", (unsigned) (mean_r + 0.5f),
+                 (unsigned) (mean_g + 0.5f), (unsigned) (mean_b + 0.5f));
+        if (mean_r > 0.0f && mean_b > 0.0f) {
+          ESP_LOGI(TAG, "WB hint for neutral grey: wb_r=%.2f wb_b=%.2f", mean_g / mean_r,
+                   mean_g / mean_b);
+        }
+        ESP_LOGD(TAG, "  histogram 16x16: %u/%u/%u/%u/%u/%u/%u/%u/%u/%u/%u/%u/%u/%u/%u/%u",
+                 (unsigned) buckets[0], (unsigned) buckets[1], (unsigned) buckets[2], (unsigned) buckets[3],
+                 (unsigned) buckets[4], (unsigned) buckets[5], (unsigned) buckets[6], (unsigned) buckets[7],
+                 (unsigned) buckets[8], (unsigned) buckets[9], (unsigned) buckets[10], (unsigned) buckets[11],
+                 (unsigned) buckets[12], (unsigned) buckets[13], (unsigned) buckets[14], (unsigned) buckets[15]);
       }
 
       // Gray-world auto white balance and software auto exposure, both driven
@@ -878,9 +910,21 @@ void P4CSICamera::pipeline_task_() {
         }
       }
     }
-  const uint32_t t_proc_end = millis();
+    const uint32_t t_proc_end = millis();
+    this->last_work_ms_ = t_proc_end - t_proc_start;  // pacing estimate
 
-  // Encode into a free JPEG slot. If every slot is still owned by a slow
+    if (!needs_image && !streaming) {
+      // Nobody wants this frame: the AE/AWB loops already ran on the pixel
+      // pass, so skip the encode (48 ms of DMA for nothing) and hand the
+      // V4L2 buffer straight back.
+      if (ioctl(this->video_fd_, VIDIOC_QBUF, &buf) != 0) {
+        ESP_LOGW(TAG, "VIDIOC_QBUF failed");
+      }
+      this->last_update_ = millis();
+      continue;
+    }
+
+    // Encode into a free JPEG slot. If every slot is still owned by a slow
     // reader, drop this frame rather than overwrite bytes being transmitted:
     // readers always get complete, untorn JPEGs, and the cadence recovers on
     // the next tick.
@@ -911,6 +955,7 @@ void P4CSICamera::pipeline_task_() {
                                          frame_data, frame_size,
                                          slot->data, slot->cap, &jpeg_size);
     const uint32_t t_enc_end = millis();
+    this->last_work_ms_ = t_enc_end - t_proc_start;  // pacing estimate incl. encode
 
     // Return the V4L2 buffer after encoding
     if (ioctl(this->video_fd_, VIDIOC_QBUF, &buf) != 0) {

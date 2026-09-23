@@ -270,6 +270,10 @@ class P4CSICamera : public camera::Camera {
   void pipeline_task_();
   TaskHandle_t pipeline_task_handle_{nullptr};
   QueueHandle_t publish_queue_{nullptr};
+  // Duration of the last pipeline cycle (dequeue..encode). The pacing wait
+  // subtracts it from the interval so frames publish at a fixed RATE
+  // (interval), not interval + work.
+  uint32_t last_work_ms_{0};
   // Guards single_/stream_requesters_ between the pipeline task (reads and
   // consumes) and the API/loop task (sets bits on client actions).
   portMUX_TYPE requesters_mux_ = portMUX_INITIALIZER_UNLOCKED;
