@@ -199,34 +199,39 @@ async def to_code(config):
     }.items():
         add_idf_sdkconfig_option(opt, val)
 
-    # esp-video-components fork: adds the OV02C10 sensor driver plus its IPA
-    # JSON tuning file (sensors/ov02c10/cfg/ov02c10_default.json) and the
-    # project_include.cmake branch that registers it with esp_ipa.
+    # Vendored IDF components (see idf_components/ at the repo root):
+    # a minimal, pruned copy of Espressif's esp-video-components carrying the
+    # one local addition this project needs - the OV02C10 sensor driver plus
+    # its IPA JSON tuning file (sensors/ov02c10/cfg/ov02c10_default.json) and
+    # the project_include.cmake branch that registers it with esp_ipa.
+    # Without a JSON the codegen emits a stub whose esp_ipa_pipeline_get_config()
+    # returns NULL, esp_video_init() skips the ISP pipeline and the camera
+    # runs untuned.
     #
-    # Upstream has no OV02C10 support, so ESP_IPA_JSON_CONFIG_FILE_PATH stays
-    # empty and esp_ipa_config.py emits a stub whose
-    # esp_ipa_pipeline_get_config() returns NULL. esp_video_init() then skips
-    # esp_video_isp_pipeline_init() entirely and the ISP runs untuned.
+    # Upstream of the vendored tree: github.com/espressif/esp-video-components
+    # (fork commit 3b96a69). Pruned to: esp_video (no examples/test_apps, no
+    # esp_h264/usb_host_uvc registry deps), esp_cam_sensor (ov02c10 as the
+    # only sensor), esp_ipa (only the IDF-5.5 prebuilt lib), esp_sccb_intf.
+    # The four must stay siblings: the manifests reference each other via
+    # override_path (esp_video -> ../esp_cam_sensor, ../esp_ipa;
+    # esp_cam_sensor -> ../esp_sccb_intf).
     #
-    # The fork lives in the workspace at esp-video-components/ and is consumed
-    # as a local path, so no git remote or pinned ref is required.
-    # This file is <workspace>/p4_csi_camera_repo/components/p4_csi_camera/
-    # __init__.py, so four dirnames get to the workspace root.
-    ESP_VIDEO_FORK = os.path.join(
-        os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(
-            os.path.abspath(__file__))))),
-        "esp-video-components",
+    # This file is <repo>/components/p4_csi_camera/__init__.py, so three
+    # dirnames get to the repo root.
+    IDF_COMPONENTS_DIR = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+        "idf_components",
     )
 
     add_idf_component(
         name="esp_video",
-        path=os.path.join(ESP_VIDEO_FORK, "esp_video"),
+        path=os.path.join(IDF_COMPONENTS_DIR, "esp_video"),
     )
     add_idf_component(
         name="esp_cam_sensor",
-        path=os.path.join(ESP_VIDEO_FORK, "esp_cam_sensor"),
+        path=os.path.join(IDF_COMPONENTS_DIR, "esp_cam_sensor"),
     )
     add_idf_component(
         name="esp_ipa",
-        path=os.path.join(ESP_VIDEO_FORK, "esp_ipa"),
+        path=os.path.join(IDF_COMPONENTS_DIR, "esp_ipa"),
     )
