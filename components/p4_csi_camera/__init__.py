@@ -37,6 +37,7 @@ CONF_SW_WB_B = "sw_wb_b"
 CONF_SW_AWB = "sw_awb"
 CONF_AE_LOCK = "ae_lock"
 CONF_DONT_INIT_LDO = "dont_init_ldo"
+CONF_SCALE = "scale"
 
 p4_csi_camera_ns = cg.esphome_ns.namespace("p4_csi_camera")
 P4CSICamera = p4_csi_camera_ns.class_(
@@ -107,6 +108,11 @@ CONFIG_SCHEMA = (
             # AE-target register write is best-effort only - it has no
             # visible effect on rev1.3 boards.
             cv.Optional(CONF_AE_LOCK, default=False): cv.boolean,
+            # Boot default for the resolution scale (runtime-switchable via
+            # the "Resolution Scale" select entity). The PPA hardware
+            # scaler does the resize by DMA; 0.75/0.5/0.25 are the exact
+            # 12/16, 8/16 and 4/16 steps (1440x810 / 960x540 / 480x270).
+            cv.Optional(CONF_SCALE, default=1.0): cv.one_of(1.0, 0.75, 0.5, 0.25),
             # Set true when the YAML declares an esp_ldo channel for the MIPI
             # PHY (mandatory with a mipi_dsi display): both the DSI and CSI
             # PHYs run from LDO channel 3, and the esp_ldo component must be
@@ -154,6 +160,7 @@ async def to_code(config):
     cg.add(var.set_sw_awb(config[CONF_SW_AWB]))
     cg.add(var.set_ae_lock(config[CONF_AE_LOCK]))
     cg.add(var.set_dont_init_ldo(config[CONF_DONT_INIT_LDO]))
+    cg.add(var.set_scale(config[CONF_SCALE]))
 
     cg.add_define("USE_P4_CSI_CAMERA")
 

@@ -7,6 +7,8 @@
 
 #include "esp_err.h"
 #include "esp_log.h"
+#include "esp_heap_caps.h"
+#include "esp_private/esp_cache_private.h"
 #include "esp_video_init.h"
 #include "esp_task_wdt.h"
 #include "linux/videodev2.h"
@@ -254,6 +256,30 @@ void P4CSICamera::set_sw_awb_runtime(bool awb) {
   // No state to reset: the gray-world loop warm-starts from the current
   // sw_wb_* gains on its next frame.
   ESP_LOGI(TAG, "Software auto white balance %s", awb ? "enabled (gray-world)" : "disabled");
+}
+
+void P4CSICamera::set_scale(float scale) {
+  // YAML boot default (float) -> PPA 1/16-step numerator.
+  if (scale <= 0.25f + 0.01f) {
+    this->scale_num_ = 4;
+  } else if (scale <= 0.5f + 0.01f) {
+    this->scale_num_ = 8;
+  } else if (scale <= 0.75f + 0.01f) {
+    this->scale_num_ = 12;
+  } else {
+    this->scale_num_ = 16;
+  }
+}
+
+void P4CSICamera::set_max_framerate_runtime(float fps) {
+  if (fps < 0.5f) {
+    fps = 0.5f;
+  } else if (fps > 10.0f) {
+    fps = 10.0f;
+  }
+  this->max_update_interval_ = (uint32_t) (1000.0f / fps);
+  ESP_LOGI(TAG, "Max framerate set to %.1f fps (interval %ums)", fps,
+           (unsigned) this->max_update_interval_);
 }
 
 // One gray-world AWB update for a single channel: move the gain 25% toward
@@ -591,6 +617,40 @@ void P4CSICamera::setup() {
     return;
   }
 
+  // PPA downscaling setup. The client and output buffer are created once,
+  // unconditionally: the buffer is sized for 75% (the largest reduced size,
+  // ~2.3 MB) so the runtime scale select never needs to reallocate. Smaller
+  // scales use a prefix of the buffer. Failure only disables the reduced
+  // sizes (the camera keeps working at 100%).
+  this->capture_width_ = this->frame_width_;
+  this->capture_height_ = this->frame_height_;
+  {
+    const uint32_t max_w = (uint32_t) this->capture_width_ * 12 / 16;
+    const uint32_t max_h = (uint32_t) this->capture_height_ * 12 / 16;
+    size_t alignment = 0;
+    ppa_client_config_t ppa_cfg = {};
+    ppa_cfg.oper_type = PPA_OPERATION_SRM;
+    ppa_cfg.max_pending_trans_num = 1;
+    if (ppa_register_client(&ppa_cfg, &this->ppa_client_) != ESP_OK) {
+      ESP_LOGW(TAG, "PPA client registration failed - resolution scale disabled (running at 100%%)");
+    } else if (esp_cache_get_alignment(MALLOC_CAP_SPIRAM | MALLOC_CAP_DMA, &alignment) != ESP_OK ||
+               alignment == 0) {
+      ESP_LOGW(TAG, "Cache alignment query failed - resolution scale disabled (running at 100%%)");
+    } else {
+      this->scaled_buf_size_ = (max_w * max_h * 2 + alignment - 1) / alignment * alignment;
+      this->scaled_buf_ = (uint8_t *) heap_caps_aligned_alloc(alignment, this->scaled_buf_size_,
+                                                              MALLOC_CAP_SPIRAM);
+      if (this->scaled_buf_ == nullptr) {
+        ESP_LOGW(TAG, "Scaled buffer alloc failed (%zu bytes) - resolution scale disabled (running at 100%%)",
+                 this->scaled_buf_size_);
+        this->scaled_buf_size_ = 0;
+      } else {
+        this->ppa_ready_ = true;
+        ESP_LOGI(TAG, "PPA scaling ready (buffer %zu bytes)", this->scaled_buf_size_);
+      }
+    }
+  }
+
   this->initialized_ = true;
   ESP_LOGI(TAG, "Camera initialized successfully! Streaming %dx%d", this->frame_width_, this->frame_height_);
 
@@ -649,12 +709,16 @@ void P4CSICamera::pipeline_task_() {
     // Pacing: wait for the remaining interval unless a single-shot request
     // is pending (those capture immediately). A notify from request_image()/
     // start_stream() wakes the wait early, so snapshots don't sit out the
-    // 10 s idle cadence and stream starts are instant.
+    // 10 s idle cadence and stream starts are instant. The scale snapshot
+    // rides in the same critical section: entity changes apply at the next
+    // frame boundary, never mid-frame.
     uint8_t single;
     uint8_t stream;
+    uint8_t scale_num;
     portENTER_CRITICAL(&this->requesters_mux_);
     single = this->single_requesters_;
     stream = this->stream_requesters_;
+    scale_num = this->scale_num_;
     portEXIT_CRITICAL(&this->requesters_mux_);
 
     const uint32_t interval = stream != 0 ? this->max_update_interval_ : this->idle_update_interval_;
@@ -692,6 +756,55 @@ void P4CSICamera::pipeline_task_() {
     uint32_t t_proc_start = millis();
     uint8_t *frame_data = this->frame_buffers_[buf.index];
     size_t frame_size = buf.bytesused > 0 ? buf.bytesused : this->frame_buf_size_;
+
+    // Output geometry for this frame. At 100% everything runs on the V4L2
+    // buffer directly; below that the PPA scales (and mirrors, replacing
+    // the software flips) into the scratch buffer by DMA, and the sensor
+    // buffer goes straight back to the V4L2 queue.
+    const bool via_ppa = this->ppa_ready_ && scale_num < 16;
+    uint16_t out_w = this->frame_width_;
+    uint16_t out_h = this->frame_height_;
+    bool buf_requeued = false;
+    if (via_ppa) {
+      out_w = (uint16_t) ((uint32_t) this->capture_width_ * scale_num / 16);
+      out_h = (uint16_t) ((uint32_t) this->capture_height_ * scale_num / 16);
+
+      ppa_srm_oper_config_t srm = {};
+      srm.in.buffer = frame_data;
+      srm.in.pic_w = this->capture_width_;
+      srm.in.pic_h = this->capture_height_;
+      srm.in.block_w = this->capture_width_;
+      srm.in.block_h = this->capture_height_;
+      srm.in.srm_cm = PPA_SRM_COLOR_MODE_RGB565;
+      srm.out.buffer = this->scaled_buf_;
+      srm.out.buffer_size = this->scaled_buf_size_;
+      srm.out.pic_w = out_w;
+      srm.out.pic_h = out_h;
+      srm.out.srm_cm = PPA_SRM_COLOR_MODE_RGB565;
+      // scale factor as num/16 (exact for 12/8/4)
+      srm.scale_x = (float) scale_num / 16.0f;
+      srm.scale_y = srm.scale_x;
+      // Flip switches fold into the same DMA op while scaling.
+      srm.mirror_x = this->horizontal_flip_;
+      srm.mirror_y = this->vertical_flip_;
+      srm.mode = PPA_TRANS_MODE_BLOCKING;
+      esp_err_t perr = ppa_do_scale_rotate_mirror(this->ppa_client_, &srm);
+      if (perr != ESP_OK) {
+        ESP_LOGW(TAG, "PPA scale to %ux%u failed: %s - skipping frame", out_w, out_h,
+                 esp_err_to_name(perr));
+        if (ioctl(this->video_fd_, VIDIOC_QBUF, &buf) != 0) {
+          ESP_LOGW(TAG, "VIDIOC_QBUF failed");
+        }
+        vTaskDelay(pdMS_TO_TICKS(5));
+        continue;
+      }
+      if (ioctl(this->video_fd_, VIDIOC_QBUF, &buf) != 0) {
+        ESP_LOGW(TAG, "VIDIOC_QBUF failed");
+      }
+      buf_requeued = true;
+      frame_data = this->scaled_buf_;
+      frame_size = (size_t) out_w * out_h * 2;
+    }
 
     // Apply software white balance (+ optional gray-world automation) and tone
     // mapping to RGB565 data. The ISP demosaic produces a green-biased image
@@ -886,8 +999,9 @@ void P4CSICamera::pipeline_task_() {
         }
       }
 
-      // Software vertical flip (swap rows top-to-bottom)
-      if (this->vertical_flip_) {
+      // Software vertical flip (swap rows top-to-bottom). Skipped while the
+      // PPA runs: mirror_y in the scale op replaces it.
+      if (this->vertical_flip_ && !via_ppa) {
         uint16_t *row_buf = (uint16_t *) this->flip_row_buf_;
         for (int y = 0; y < this->frame_height_ / 2; y++) {
           uint16_t *top = pixels + y * this->frame_width_;
@@ -898,8 +1012,9 @@ void P4CSICamera::pipeline_task_() {
         }
       }
 
-      // Software horizontal flip (mirror each row)
-      if (this->horizontal_flip_) {
+      // Software horizontal flip (mirror each row). Skipped while the PPA
+      // runs: mirror_x in the scale op replaces it.
+      if (this->horizontal_flip_ && !via_ppa) {
         for (int y = 0; y < this->frame_height_; y++) {
           uint16_t *row = pixels + y * this->frame_width_;
           for (int x = 0; x < this->frame_width_ / 2; x++) {
@@ -917,7 +1032,7 @@ void P4CSICamera::pipeline_task_() {
       // Nobody wants this frame: the AE/AWB loops already ran on the pixel
       // pass, so skip the encode (48 ms of DMA for nothing) and hand the
       // V4L2 buffer straight back.
-      if (ioctl(this->video_fd_, VIDIOC_QBUF, &buf) != 0) {
+      if (!buf_requeued && ioctl(this->video_fd_, VIDIOC_QBUF, &buf) != 0) {
         ESP_LOGW(TAG, "VIDIOC_QBUF failed");
       }
       this->last_update_ = millis();
@@ -931,7 +1046,7 @@ void P4CSICamera::pipeline_task_() {
     JpegSlot *slot = this->acquire_jpeg_slot_();
     if (slot == nullptr) {
       ESP_LOGD(TAG, "All JPEG slots in flight, dropping frame");
-      if (ioctl(this->video_fd_, VIDIOC_QBUF, &buf) != 0) {
+      if (!buf_requeued && ioctl(this->video_fd_, VIDIOC_QBUF, &buf) != 0) {
         ESP_LOGW(TAG, "VIDIOC_QBUF failed");
       }
       this->last_update_ = millis();
@@ -947,8 +1062,8 @@ void P4CSICamera::pipeline_task_() {
     enc_cfg.src_type = JPEG_ENCODE_IN_FORMAT_RGB565;
     enc_cfg.sub_sample = JPEG_DOWN_SAMPLING_YUV420;
     enc_cfg.image_quality = this->jpeg_quality_;
-    enc_cfg.width = this->frame_width_;
-    enc_cfg.height = this->frame_height_;
+    enc_cfg.width = out_w;
+    enc_cfg.height = out_h;
 
     uint32_t jpeg_size = 0;
     esp_err_t err = jpeg_encoder_process(this->jpeg_handle_, &enc_cfg,
@@ -957,8 +1072,9 @@ void P4CSICamera::pipeline_task_() {
     const uint32_t t_enc_end = millis();
     this->last_work_ms_ = t_enc_end - t_proc_start;  // pacing estimate incl. encode
 
-    // Return the V4L2 buffer after encoding
-    if (ioctl(this->video_fd_, VIDIOC_QBUF, &buf) != 0) {
+    // Return the V4L2 buffer after encoding (unless the PPA path already
+    // returned it right after the scale copy).
+    if (!buf_requeued && ioctl(this->video_fd_, VIDIOC_QBUF, &buf) != 0) {
       ESP_LOGW(TAG, "VIDIOC_QBUF failed");
     }
 
@@ -972,8 +1088,7 @@ void P4CSICamera::pipeline_task_() {
 
     this->last_update_ = millis();
 
-    ESP_LOGD(TAG, "Frame: %dx%d, JPEG: %u bytes", this->frame_width_, this->frame_height_,
-             (unsigned) jpeg_size);
+    ESP_LOGD(TAG, "Frame: %ux%u, JPEG: %u bytes", out_w, out_h, (unsigned) jpeg_size);
     if (this->frame_count_ % 50 == 0) {
       ESP_LOGI(TAG, "Pipeline: proc=%lums enc=%lums", (unsigned long) (t_proc_end - t_proc_start),
                (unsigned long) (t_enc_end - t_proc_end));
@@ -1015,7 +1130,9 @@ P4CSICamera::JpegSlot *P4CSICamera::acquire_jpeg_slot_() {
 
 void P4CSICamera::dump_config() {
   ESP_LOGCONFIG(TAG, "ESP32-P4 CSI Camera (OV02C10):");
-  ESP_LOGCONFIG(TAG, "  Resolution: %dx%d", this->frame_width_, this->frame_height_);
+  ESP_LOGCONFIG(TAG, "  Resolution: %ux%u", this->frame_width_, this->frame_height_);
+  ESP_LOGCONFIG(TAG, "  Scale: %u/16 (%s)", this->scale_num_,
+                this->ppa_ready_ ? "PPA ready" : "PPA unavailable, fixed at 100%");
   ESP_LOGCONFIG(TAG, "  Data Lanes: %d", this->data_lanes_);
   ESP_LOGCONFIG(TAG, "  Max Update Interval: %u ms", (unsigned) this->max_update_interval_);
   ESP_LOGCONFIG(TAG, "  Initialized: %s", this->initialized_ ? "YES" : "NO");

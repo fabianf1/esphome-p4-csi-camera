@@ -14,6 +14,7 @@
 #include <freertos/task.h>
 
 #include "driver/jpeg_encode.h"
+#include "driver/ppa.h"
 
 namespace esphome {
 namespace p4_csi_camera {
@@ -104,6 +105,23 @@ class P4CSICamera : public camera::Camera {
   // LDO channel 3 itself and fail because the YAML component already owns
   // it. The YAML channel powers both DSI and CSI.
   void set_dont_init_ldo(bool dont_init) { this->dont_init_ldo_ = dont_init; }
+  // Resolution scale: 16 = 100%, 12 = 75%, 8 = 50%, 4 = 25% (numerator of
+  // the PPA 1/16-step scale). set_scale() takes the YAML boot default as a
+  // float; the select entity switches it at runtime via set_scale_runtime().
+  void set_scale(float scale);
+  void set_scale_runtime(uint8_t scale_num) {
+    // 16/12/8/4 only (see the select platform); guard anyway.
+    this->scale_num_ = (scale_num == 16 || scale_num == 12 || scale_num == 8 || scale_num == 4)
+                           ? scale_num : 16;
+  }
+  uint8_t get_scale_num() const { return this->scale_num_; }
+  bool is_ppa_ready() const { return this->ppa_ready_; }
+  // Max framerate in fps (0.5-10). Runtime-switchable; sets the pacing
+  // interval (1000/fps ms).
+  void set_max_framerate_runtime(float fps);
+  float get_max_framerate() const {
+    return this->max_update_interval_ == 0 ? 0.0f : 1000.0f / (float) this->max_update_interval_;
+  }
   // Boot-time AGC lock. Locked = exposure frozen (software gain hold + the
   // sensor-side AGC off); unlocked = the software AE loop follows the AE
   // target number.
@@ -275,10 +293,24 @@ class P4CSICamera : public camera::Camera {
   // (interval), not interval + work.
   uint32_t last_work_ms_{0};
   // Guards single_/stream_requesters_ between the pipeline task (reads and
-  // consumes) and the API/loop task (sets bits on client actions).
+  // consumes) and the API/loop task (sets bits on client actions). Also
+  // snapshots scale_num_ and the pacing interval in the same critical
+  // section, so runtime entity changes apply at a frame boundary.
   portMUX_TYPE requesters_mux_ = portMUX_INITIALIZER_UNLOCKED;
   // Scratch row buffer for the software vertical flip (one frame row).
   uint8_t *flip_row_buf_{nullptr};
+
+  // PPA hardware downscaling (scale < 100%). The client and the output
+  // buffer are created once in setup() - the buffer sized for 75%, the
+  // largest reduced size, so runtime scale switches never reallocate. At
+  // 100% the PPA is bypassed and the software path runs on the V4L2 buffer.
+  uint8_t scale_num_{16};
+  uint16_t capture_width_{0};
+  uint16_t capture_height_{0};
+  ppa_client_handle_t ppa_client_{nullptr};
+  uint8_t *scaled_buf_{nullptr};
+  size_t scaled_buf_size_{0};
+  bool ppa_ready_{false};
 
   // Callbacks
   CallbackManager<void(std::shared_ptr<camera::CameraImage>)> new_image_callback_{};
@@ -292,6 +324,7 @@ extern P4CSICamera *global_p4_csi_camera;
 
 // Include platform headers so codegen can find the classes
 #include "p4_csi_camera_number.h"
+#include "p4_csi_camera_select.h"
 #include "p4_csi_camera_switch.h"
 
 #endif  // USE_ESP32_VARIANT_ESP32P4

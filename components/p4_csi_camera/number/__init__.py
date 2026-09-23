@@ -17,6 +17,7 @@ NUM_WB_RED = 1
 NUM_WB_GREEN = 2
 NUM_WB_BLUE = 3
 NUM_AE_TARGET = 4
+NUM_MAX_FRAMERATE = 5
 
 # cv.enum returns the validated key string; keep both tables keyed alike.
 NUMBER_TYPES = {
@@ -25,6 +26,7 @@ NUMBER_TYPES = {
     "white_balance_green": NUM_WB_GREEN,
     "white_balance_blue": NUM_WB_BLUE,
     "exposure_target": NUM_AE_TARGET,
+    "max_framerate": NUM_MAX_FRAMERATE,
 }
 
 # type name -> (min, max, step)
@@ -34,6 +36,7 @@ NUMBER_RANGES = {
     "white_balance_green": (0.1, 4.0, 0.01),
     "white_balance_blue": (0.1, 4.0, 0.01),
     "exposure_target": (2, 200, 1),
+    "max_framerate": (0.5, 10.0, 0.5),
 }
 
 P4CSICameraNumber = p4_csi_camera_ns.class_(

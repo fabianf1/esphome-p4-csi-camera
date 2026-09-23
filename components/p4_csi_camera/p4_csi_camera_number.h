@@ -18,6 +18,7 @@ enum CameraNumberType : uint8_t {
   NUM_WB_GREEN = 2,
   NUM_WB_BLUE = 3,
   NUM_AE_TARGET = 4,
+  NUM_MAX_FRAMERATE = 5,
 };
 
 class P4CSICameraNumber : public number::Number, public Component {
@@ -40,9 +41,12 @@ class P4CSICameraNumber : public number::Number, public Component {
       case NUM_AE_TARGET:
         val = (float) this->camera_->get_ae_target();
         break;
+      case NUM_MAX_FRAMERATE:
+        val = this->camera_->get_max_framerate();
+        break;
       case NUM_JPEG_QUALITY:
       default:
-        val = this->camera_->get_jpeg_quality();
+        val = (float) this->camera_->get_jpeg_quality();
         break;
     }
     this->publish_state(val);
@@ -97,6 +101,9 @@ class P4CSICameraNumber : public number::Number, public Component {
         break;
       case NUM_AE_TARGET:
         this->camera_->set_ae_target_runtime((int) value);
+        break;
+      case NUM_MAX_FRAMERATE:
+        this->camera_->set_max_framerate_runtime(value);
         break;
       case NUM_JPEG_QUALITY:
       default:
