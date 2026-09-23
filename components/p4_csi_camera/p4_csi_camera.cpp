@@ -625,14 +625,19 @@ void P4CSICamera::loop() {
   }
   PublishItem item;
   while (xQueueReceive(this->publish_queue_, &item, 0) == pdTRUE) {
-    auto image = std::make_shared<P4CSICameraImage>(item.data, item.length, item.requesters, item.lease);
+    // Real shared_ptr copy (constructor, refcount++) from the slot - never
+    // through the memcpy-ing queue (see PublishItem in the header). The slot
+    // stays reserved until this image and its last reader are gone.
+    std::shared_ptr<uint8_t> lease = this->jpeg_slots_[item.slot_index].lease;
+    auto image = std::make_shared<P4CSICameraImage>(item.data, item.length, item.requesters,
+                                                    std::move(lease));
     this->current_image_ = image;
     this->new_image_callback_.call(image);
     for (auto *listener : this->listeners_) {
       listener->on_camera_image(image);
     }
     this->current_image_.reset();
-  }  // item destructs here: the JPEG slot lease drops back to 1 (reusable)
+  }
 }
 
 void P4CSICamera::pipeline_task_trampoline_(void *self) {
@@ -930,15 +935,15 @@ void P4CSICamera::pipeline_task_() {
     }
 
     if (needs_image || streaming) {
-      // Hand the finished frame to loop() for publishing. The item holds a
-      // lease reference so the slot stays reserved until loop() has handed
-      // the image to every subscriber; if the queue is full the frame is
-      // dropped and the single-shot bits stay pending (retried next tick).
+      // Hand the finished frame to loop() for publishing (POD only - see
+      // PublishItem). The slot stays reserved because loop() takes its lease
+      // copy; if the queue is full the frame is dropped and the single-shot
+      // bits stay pending (retried next tick).
       PublishItem item{};
-      item.lease = slot->lease;
       item.data = slot->data;
       item.length = (size_t) jpeg_size;
       item.requesters = single | stream;
+      item.slot_index = (int) (slot - this->jpeg_slots_);
       if (xQueueSend(this->publish_queue_, &item, 0) != pdTRUE) {
         ESP_LOGD(TAG, "Publish queue full, dropping frame");
       } else {

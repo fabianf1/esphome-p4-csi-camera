@@ -254,11 +254,17 @@ class P4CSICamera : public camera::Camera {
   // and reads it back from loop() - both must stay on loopTask or the reader
   // tears (observed as a LoadProhibited panic at a garbage address). The
   // task only hands finished frames to publish_queue_; loop() publishes.
+  //
+  // PublishItem must stay POD: xQueueSend/xQueueReceive copy items with
+  // memcpy, which would corrupt a std::shared_ptr's refcount (the slot then
+  // reads as permanently in-flight and its control block gets freed while
+  // still referenced - seen as "All JPEG slots in flight" forever). loop()
+  // takes the real shared_ptr lease copy from the slot on its own task.
   struct PublishItem {
-    std::shared_ptr<uint8_t> lease;  // keeps the JPEG slot reserved
     uint8_t *data;
     size_t length;
     uint8_t requesters;
+    int slot_index;
   };
   static void pipeline_task_trampoline_(void *self);
   void pipeline_task_();
