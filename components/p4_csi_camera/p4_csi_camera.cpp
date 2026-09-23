@@ -594,6 +594,16 @@ void P4CSICamera::setup() {
   this->initialized_ = true;
   ESP_LOGI(TAG, "Camera initialized successfully! Streaming %dx%d", this->frame_width_, this->frame_height_);
 
+  // Finished frames are handed to loop() through this queue; see the
+  // PublishItem comment in the header for why publishing must run on
+  // loopTask and not in the pipeline task.
+  this->publish_queue_ = xQueueCreate(4, sizeof(PublishItem));
+  if (this->publish_queue_ == nullptr) {
+    ESP_LOGE(TAG, "Failed to create publish queue");
+    this->mark_failed();
+    return;
+  }
+
   // Start the pipeline task (see its declaration in the header for why this
   // must not run in loop()). Core 0: loopTask (and with it, LVGL) is pinned
   // to core 1. Priority 2: above idle, below the network tasks.
@@ -607,8 +617,22 @@ void P4CSICamera::setup() {
 }
 
 void P4CSICamera::loop() {
-  // The frame pipeline runs in its own task (see pipeline_task_); loopTask
-  // stays free for LVGL and everything else.
+  // Publish finished frames on loopTask: the API connection mutates its
+  // CameraImageReader from the image callback and reads it in loop() - both
+  // sides must run on the same task (see PublishItem in the header).
+  if (this->publish_queue_ == nullptr) {
+    return;
+  }
+  PublishItem item;
+  while (xQueueReceive(this->publish_queue_, &item, 0) == pdTRUE) {
+    auto image = std::make_shared<P4CSICameraImage>(item.data, item.length, item.requesters, item.lease);
+    this->current_image_ = image;
+    this->new_image_callback_.call(image);
+    for (auto *listener : this->listeners_) {
+      listener->on_camera_image(image);
+    }
+    this->current_image_.reset();
+  }  // item destructs here: the JPEG slot lease drops back to 1 (reusable)
 }
 
 void P4CSICamera::pipeline_task_trampoline_(void *self) {
@@ -616,10 +640,6 @@ void P4CSICamera::pipeline_task_trampoline_(void *self) {
 }
 
 void P4CSICamera::pipeline_task_() {
-  // No-op unless this task was added to the watchdog (it isn't by default);
-  // kept so a future wdt subscription stays safe during long encode waits.
-  esp_task_wdt_reset();
-
   while (true) {
     // Pacing: wait for the remaining interval unless a single-shot request
     // is pending (those capture immediately). A notify from request_image()/
@@ -637,7 +657,6 @@ void P4CSICamera::pipeline_task_() {
     const uint32_t elapsed = now - (uint32_t) this->last_update_;
     if (single == 0 && elapsed < interval) {
       ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(interval - elapsed));
-      esp_task_wdt_reset();
       continue;  // re-read requesters/interval: a stream may have started
     }
 
@@ -854,12 +873,9 @@ void P4CSICamera::pipeline_task_() {
         }
       }
     }
-    const uint32_t t_proc_end = millis();
+  const uint32_t t_proc_end = millis();
 
-    // Feed the watchdog before heavy encode operation
-    esp_task_wdt_reset();
-
-    // Encode into a free JPEG slot. If every slot is still owned by a slow
+  // Encode into a free JPEG slot. If every slot is still owned by a slow
     // reader, drop this frame rather than overwrite bytes being transmitted:
     // readers always get complete, untorn JPEGs, and the cadence recovers on
     // the next tick.
@@ -914,24 +930,24 @@ void P4CSICamera::pipeline_task_() {
     }
 
     if (needs_image || streaming) {
-      // Consume exactly the single-shot bits captured at the top of this
-      // iteration; bits that arrived meanwhile stay pending for the next
-      // frame.
-      portENTER_CRITICAL(&this->requesters_mux_);
-      this->single_requesters_ &= ~single;
-      portEXIT_CRITICAL(&this->requesters_mux_);
-      const uint8_t requesters = single | stream;
-
-      // The image adds a reference on the slot's lease; the slot becomes free
-      // again only when its last reader releases the image.
-      auto image = std::make_shared<P4CSICameraImage>(slot->data, (size_t) jpeg_size, requesters,
-                                                      slot->lease);
-      this->current_image_ = image;
-      this->new_image_callback_.call(image);
-      for (auto *listener : this->listeners_) {
-        listener->on_camera_image(image);
+      // Hand the finished frame to loop() for publishing. The item holds a
+      // lease reference so the slot stays reserved until loop() has handed
+      // the image to every subscriber; if the queue is full the frame is
+      // dropped and the single-shot bits stay pending (retried next tick).
+      PublishItem item{};
+      item.lease = slot->lease;
+      item.data = slot->data;
+      item.length = (size_t) jpeg_size;
+      item.requesters = single | stream;
+      if (xQueueSend(this->publish_queue_, &item, 0) != pdTRUE) {
+        ESP_LOGD(TAG, "Publish queue full, dropping frame");
+      } else {
+        // Consume exactly the single-shot bits captured at the top of this
+        // iteration; bits that arrived meanwhile stay pending.
+        portENTER_CRITICAL(&this->requesters_mux_);
+        this->single_requesters_ &= ~single;
+        portEXIT_CRITICAL(&this->requesters_mux_);
       }
-      this->current_image_.reset();
     }
   }
 }
@@ -989,9 +1005,6 @@ void P4CSICamera::add_image_callback(
 }
 camera::CameraImageReader *P4CSICamera::create_image_reader() {
   return new P4CSICameraImageReader();
-}
-bool P4CSICamera::has_requested_image_() const {
-  return this->single_requesters_ != 0;
 }
 
 void P4CSICamera::set_jpeg_quality_runtime(uint8_t quality) {

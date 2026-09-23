@@ -9,6 +9,7 @@
 
 #include <vector>
 #include <freertos/FreeRTOS.h>
+#include <freertos/queue.h>
 #include <freertos/semphr.h>
 #include <freertos/task.h>
 
@@ -149,8 +150,6 @@ class P4CSICamera : public camera::Camera {
   camera::CameraImageReader *create_image_reader() override;
 
  protected:
-  bool has_requested_image_() const;
-
   // Configuration
   uint8_t data_lanes_{2};
   int8_t reset_pin_{-1};
@@ -243,15 +242,28 @@ class P4CSICamera : public camera::Camera {
   uint8_t stream_requesters_{0};
   uint64_t last_update_{0};
 
-  // The whole frame pipeline (dequeue -> WB/tone -> flips -> JPEG encode ->
-  // publish) runs in this dedicated task, NOT in loop(): loopTask is where
-  // LVGL renders (LvglComponent::loop calls lv_timer_handler), and a frame's
+  // The whole frame pipeline (dequeue -> WB/tone -> flips -> JPEG encode)
+  // runs in this dedicated task, NOT in loop(): loopTask is where LVGL
+  // renders (LvglComponent::loop calls lv_timer_handler), and a frame's
   // ~100+ ms of work there stalled the display whenever the camera streamed.
   // Pinned to core 0 (loopTask owns core 1) at priority 2 - above the idle
   // loop, below the network tasks.
+  //
+  // Publishing deliberately does NOT happen in this task: the API connection
+  // writes its CameraImageReader from the image callback (set_camera_state)
+  // and reads it back from loop() - both must stay on loopTask or the reader
+  // tears (observed as a LoadProhibited panic at a garbage address). The
+  // task only hands finished frames to publish_queue_; loop() publishes.
+  struct PublishItem {
+    std::shared_ptr<uint8_t> lease;  // keeps the JPEG slot reserved
+    uint8_t *data;
+    size_t length;
+    uint8_t requesters;
+  };
   static void pipeline_task_trampoline_(void *self);
   void pipeline_task_();
   TaskHandle_t pipeline_task_handle_{nullptr};
+  QueueHandle_t publish_queue_{nullptr};
   // Guards single_/stream_requesters_ between the pipeline task (reads and
   // consumes) and the API/loop task (sets bits on client actions).
   portMUX_TYPE requesters_mux_ = portMUX_INITIALIZER_UNLOCKED;
