@@ -1,0 +1,180 @@
+# =============================================================================
+# Camera-only example for the p4_csi_camera component.
+#
+# Streams the OV02C10 sensor to Home Assistant over the native API. Copy
+# this file next to your secrets.yaml (or copy your secrets.yaml next to
+# this file) and compile from this repo root:
+#   esphome compile camera.yaml
+#
+# See README.md for the full entity and option reference.
+# =============================================================================
+
+substitutions:
+  name: "p4-camera"
+  friendly_name: "P4 Camera"
+
+esphome:
+  name: ${name}
+  friendly_name: ${friendly_name}
+  build_flags:
+    - "-Wno-deprecated-declarations"
+
+esp32:
+  variant: esp32p4
+  flash_size: 16MB
+  cpu_frequency: 360MHZ
+  engineering_sample: true
+  framework:
+    type: esp-idf
+    advanced:
+      enable_idf_experimental_features: true
+      # NO execute_from_psram: PSRAM-resident task stacks make any flash
+      # write (NVS/preferences/WiFi) trip the cache_utils assert and
+      # boot-loop the device.
+      disable_vfs_support_termios: false
+      disable_vfs_support_select: false
+      disable_vfs_support_dir: false
+
+logger:
+  hardware_uart: USB_SERIAL_JTAG
+  level: DEBUG
+  # The esp_ipa pipeline prints ~10 debug lines per frame under the
+  # "esp-idf" tag; cap IDF-routed messages so the log stays readable.
+  logs:
+    esp-idf: INFO
+
+psram:
+  mode: hex
+  speed: 200MHz
+
+# ESP32-C6 co-processor for WiFi
+esp32_hosted:
+  variant: esp32c6
+  reset_pin: GPIO54
+  cmd_pin: GPIO19
+  clk_pin: GPIO18
+  d0_pin: GPIO14
+  d1_pin: GPIO15
+  d2_pin: GPIO16
+  d3_pin: GPIO17
+  active_high: true
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  min_auth_mode: WPA2
+  fast_connect: true
+
+api:
+
+ota:
+  - platform: esphome
+  - platform: web_server
+
+web_server:
+  port: 80
+
+# Local component (this repo). No esp_ldo entry needed here: without a
+# mipi_dsi display, esp_video powers the MIPI PHY itself.
+external_components:
+  - source:
+      type: local
+      path: components
+    components: [ p4_csi_camera ]
+
+# CSI camera configuration. The sensor's own I2C (SCCB, GPIO7/GPIO8) is
+# managed by esp_video - do NOT declare an i2c: bus for those pins.
+p4_csi_camera:
+  id: csi_cam
+  name: "Panel Camera"
+  resolution: 1928X1092
+  data_lanes: 2
+  max_framerate: 2 fps
+  jpeg_quality: 40
+  idle_framerate: 0.1 fps
+  # Hardware ISP gamma: keep 1.0 - the esp_ipa aen module drives the ISP's
+  # gamma every frame from the sensor tuning file.
+  gamma: 1.0
+  isp_brightness: 0
+  # Software tone mapping. While AE is unlocked, sw_gain is retuned live by
+  # the software AE loop toward the "Camera AE Target"; sw_gamma/sw_black
+  # stay as set here.
+  sw_gamma: 1.0
+  sw_gain: 1.0
+  sw_black: 0
+  # Gray-world auto white balance: retunes the sw_wb_* gains every frame.
+  # The values below are only the warm start (calibrated on 2026-09-20 via
+  # the "WB hint" log line: channel means r=83 g=97 b=79).
+  sw_wb_r: 1.17
+  sw_wb_g: 1.0
+  sw_wb_b: 1.23
+  sw_awb: true
+  # Boot default for the "Camera Resolution Scale" select entity (100% /
+  # 75% / 50% / 25%). Below 100% the PPA hardware scaler shrinks each frame
+  # by DMA - pixel pass, JPEG size and WiFi transfer all scale with it
+  # (50% makes 4-5 fps practical on "Camera Max Framerate").
+  scale: 1.0
+  # Exposure frozen at boot (software gain hold + sensor-side AGC off).
+  # Keep false: while unlocked, "Camera AE Target" works.
+  ae_lock: false
+
+# Runtime-adjustable controls (appear as HA entities)
+number:
+  - platform: p4_csi_camera
+    camera_id: csi_cam
+    name: "Camera JPEG Quality"
+  - platform: p4_csi_camera
+    camera_id: csi_cam
+    type: white_balance_red
+    name: "Camera WB Red"
+    icon: "mdi:tune-variant"
+  - platform: p4_csi_camera
+    camera_id: csi_cam
+    type: white_balance_green
+    name: "Camera WB Green"
+    icon: "mdi:tune-variant"
+  - platform: p4_csi_camera
+    camera_id: csi_cam
+    type: white_balance_blue
+    name: "Camera WB Blue"
+    icon: "mdi:tune-variant"
+  # Desired mean brightness (2-200), enforced by the software AE loop while
+  # "Camera AE Lock" is off.
+  - platform: p4_csi_camera
+    camera_id: csi_cam
+    type: exposure_target
+    name: "Camera AE Target"
+    icon: "mdi:exposure"
+  # Streaming pace (0.5-10 fps), applied immediately. Whether a rate holds
+  # is visible in the periodic "Pipeline: proc=...ms enc=...ms" log line.
+  - platform: p4_csi_camera
+    camera_id: csi_cam
+    type: max_framerate
+    name: "Camera Max Framerate"
+    icon: "mdi:speedometer"
+
+switch:
+  - platform: p4_csi_camera
+    camera_id: csi_cam
+    vertical_flip:
+      name: "Camera Vertical Flip"
+    horizontal_flip:
+      name: "Camera Horizontal Flip"
+    # Freeze exposure: holds the software gain and disables the sensor-side
+    # AGC. Off = software AE follows "Camera AE Target".
+    ae_lock:
+      name: "Camera AE Lock"
+    awb:
+      name: "Camera Auto White Balance"
+
+# PPA hardware downscale (runtime-switchable; flips fold into the PPA op
+# while scaling).
+select:
+  - platform: p4_csi_camera
+    camera_id: csi_cam
+    resolution_scale:
+      name: "Camera Resolution Scale"
+
+binary_sensor:
+  - platform: status
+    name: "API Status"

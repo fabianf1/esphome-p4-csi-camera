@@ -1,0 +1,308 @@
+# =============================================================================
+# Camera + display example for the p4_csi_camera component: the OV02C10
+# camera and the board's MIPI-DSI panel (Guition JC8012P4A1, JD9365) run
+# together, with an LVGL test screen showing live camera stats.
+#
+# The one thing that makes coexistence work: a single esp_ldo channel owns
+# the MIPI PHY power (both the DSI and CSI PHYs run from LDO channel 3),
+# and the camera is told not to touch it via dont_init_ldo: true.
+#
+# The gsl3680 touchscreen is deliberately NOT configured: it sits on I2C
+# GPIO7/GPIO8 - the same pins esp_video uses for the sensor's SCCB. Sharing
+# those pins between two I2C masters is its own experiment.
+#
+# Compile from this repo root:  esphome compile camera_display.yaml
+# =============================================================================
+
+substitutions:
+  name: "p4-camera-display"
+  friendly_name: "P4 Camera Display"
+
+esphome:
+  name: ${name}
+  friendly_name: ${friendly_name}
+  build_flags:
+    - "-Wno-deprecated-declarations"
+
+esp32:
+  variant: esp32p4
+  flash_size: 16MB
+  cpu_frequency: 360MHZ
+  engineering_sample: true
+  framework:
+    type: esp-idf
+    advanced:
+      enable_idf_experimental_features: true
+      # NO execute_from_psram (see camera.yaml for why - it boot-loops).
+      disable_vfs_support_termios: false
+      disable_vfs_support_select: false
+      disable_vfs_support_dir: false
+
+logger:
+  hardware_uart: USB_SERIAL_JTAG
+  level: DEBUG
+  logs:
+    esp-idf: INFO
+
+psram:
+  mode: hex
+  speed: 200MHz
+
+esp32_hosted:
+  variant: esp32c6
+  reset_pin: GPIO54
+  cmd_pin: GPIO19
+  clk_pin: GPIO18
+  d0_pin: GPIO14
+  d1_pin: GPIO15
+  d2_pin: GPIO16
+  d3_pin: GPIO17
+  active_high: true
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  min_auth_mode: WPA2
+  fast_connect: true
+
+api:
+
+ota:
+  - platform: esphome
+  - platform: web_server
+
+web_server:
+  port: 80
+
+# Single owner of the MIPI PHY power: channel 3 @ 2.5V feeds both the DSI
+# display and the CSI camera (the camera is told not to touch it via
+# dont_init_ldo: true below). Declared before the camera component so it
+# sets up first.
+esp_ldo:
+  - channel: 3
+    id: mipi_phy_ldo
+    voltage: 2.5V
+    adjustable: True
+
+# Local component (this repo)
+external_components:
+  - source:
+      type: local
+      path: components
+    components: [ p4_csi_camera ]
+
+# CSI camera configuration - identical to camera.yaml except dont_init_ldo.
+p4_csi_camera:
+  id: csi_cam
+  name: "Panel Camera"
+  resolution: 1928X1092
+  data_lanes: 2
+  max_framerate: 2 fps
+  jpeg_quality: 40
+  idle_framerate: 0.1 fps
+  gamma: 1.0
+  isp_brightness: 0
+  sw_gamma: 1.0
+  sw_gain: 1.0
+  sw_black: 0
+  sw_wb_r: 1.17
+  sw_wb_g: 1.0
+  sw_wb_b: 1.23
+  sw_awb: true
+  scale: 1.0
+  ae_lock: false
+  dont_init_ldo: true
+
+number:
+  - platform: p4_csi_camera
+    camera_id: csi_cam
+    name: "Camera JPEG Quality"
+  - platform: p4_csi_camera
+    camera_id: csi_cam
+    type: white_balance_red
+    name: "Camera WB Red"
+    icon: "mdi:tune-variant"
+  - platform: p4_csi_camera
+    camera_id: csi_cam
+    type: white_balance_green
+    name: "Camera WB Green"
+    icon: "mdi:tune-variant"
+  - platform: p4_csi_camera
+    camera_id: csi_cam
+    type: white_balance_blue
+    name: "Camera WB Blue"
+    icon: "mdi:tune-variant"
+  - platform: p4_csi_camera
+    camera_id: csi_cam
+    type: exposure_target
+    name: "Camera AE Target"
+    icon: "mdi:exposure"
+  - platform: p4_csi_camera
+    camera_id: csi_cam
+    type: max_framerate
+    name: "Camera Max Framerate"
+    icon: "mdi:speedometer"
+
+switch:
+  - platform: p4_csi_camera
+    camera_id: csi_cam
+    vertical_flip:
+      name: "Camera Vertical Flip"
+    horizontal_flip:
+      name: "Camera Horizontal Flip"
+    ae_lock:
+      name: "Camera AE Lock"
+    awb:
+      name: "Camera Auto White Balance"
+
+select:
+  - platform: p4_csi_camera
+    camera_id: csi_cam
+    resolution_scale:
+      name: "Camera Resolution Scale"
+
+binary_sensor:
+  - platform: status
+    name: "API Status"
+
+# -----------------------------------------------------------------------------
+# Display side
+# -----------------------------------------------------------------------------
+
+# Panel backlight (GPIO23 PWM), on by default.
+output:
+  - platform: ledc
+    pin: GPIO23
+    id: gpio_backlight_pwm
+    frequency: 100Hz
+    min_power: 0.03
+    zero_means_zero: true
+
+light:
+  - platform: monochromatic
+    output: gpio_backlight_pwm
+    name: "Display Backlight"
+    id: display_backlight
+    restore_mode: ALWAYS_ON
+
+# JD9365-based 800x1280 panel, shown in landscape via lvgl rotation below.
+display:
+  - platform: mipi_dsi
+    id: my_display
+    model: JC8012P4A1
+    color_order: RGB
+    reset_pin: GPIO27
+    update_interval: never
+    auto_clear_enabled: false
+    dimensions:
+      width: 800
+      height: 1280
+
+time:
+  - platform: sntp
+    id: esp_time
+
+text_sensor:
+  - platform: wifi_info
+    ip_address:
+      id: ip_sensor
+      on_value:
+        - lvgl.label.update:
+            id: lbl_ip
+            text: !lambda 'return x;'
+
+lvgl:
+  displays: my_display
+  rotation: 90
+  byte_order: little_endian
+  pages:
+    - id: coexistence_page
+      bg_color: 0x101018
+      widgets:
+        - label:
+            id: lbl_header
+            text: "Camera + Display Coexistence"
+            text_font: montserrat_20
+            text_color: 0x9BA2BC
+            align: TOP_MID
+            y: 20
+
+        - label:
+            id: lbl_clock
+            text: "--:--:--"
+            text_font: montserrat_28
+            text_color: 0xFFFFFF
+            align: TOP_MID
+            y: 60
+
+        # Animates from LVGL's own task: if this keeps spinning while the
+        # camera streams, the display render loop is healthy.
+        - spinner:
+            id: render_spinner
+            align: TOP_RIGHT
+            x: -50
+            y: 90
+            spin_time: 2s
+
+        # AE gain (sw_gain 0.25x-4x) on a log scale: 0 = 0.25x, 100 = 4x.
+        - bar:
+            id: gain_bar
+            x: 40
+            y: 150
+            width: 700
+            height: 22
+            min_value: 0
+            max_value: 100
+            animated: false
+            bg_color: 0x2A2A3A
+            indicator:
+              bg_color: 0x76C7A7
+
+        - label:
+            id: lbl_frames
+            text: "Frames: -"
+            x: 40
+            y: 200
+        - label:
+            id: lbl_ae
+            text: "AE: -"
+            x: 40
+            y: 232
+        - label:
+            id: lbl_wb
+            text: "WB: -"
+            x: 40
+            y: 264
+        - label:
+            id: lbl_ip
+            text: "IP: -"
+            x: 40
+            y: 296
+        - label:
+            id: lbl_hint
+            text: "Spinner = LVGL render loop | Bar = AE gain (0.25x-4x log)"
+            text_color: 0x606682
+            x: 40
+            y: 360
+
+# Refresh the live stats every 2 s.
+interval:
+  - interval: 2s
+    then:
+      - lvgl.label.update:
+          id: lbl_clock
+          text: !lambda 'return id(esp_time).now().strftime("%H:%M:%S");'
+      - lvgl.label.update:
+          id: lbl_frames
+          text: !lambda 'return str_sprintf("Frames: %u", (unsigned) id(csi_cam).get_frame_count());'
+      - lvgl.label.update:
+          id: lbl_ae
+          text: !lambda 'return str_sprintf("AE target %d | gain %.2fx", id(csi_cam).get_ae_target(), id(csi_cam).get_sw_gain());'
+      - lvgl.label.update:
+          id: lbl_wb
+          text: !lambda 'return str_sprintf("WB r %.2f g %.2f b %.2f (%s)", id(csi_cam).get_sw_wb_r(), id(csi_cam).get_sw_wb_g(), id(csi_cam).get_sw_wb_b(), id(csi_cam).get_sw_awb() ? "auto" : "manual");'
+      - lvgl.bar.update:
+          id: gain_bar
+          value: !lambda |-
+            float g = id(csi_cam).get_sw_gain();
+            return (int) ((std::log2f(g) + 2.0f) * 25.0f);
