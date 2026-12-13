@@ -117,6 +117,15 @@ p4_csi_camera:
   # Exposure frozen at boot (software gain hold + sensor-side AGC off).
   # Keep false: while unlocked, "Camera AE Target" works.
   ae_lock: false
+  # Low-light mode: multiplies the sensor frame length (VTS) so the AE can
+  # use a proportionally longer exposure in the dark - far less grain than
+  # analog+digital gain. Sensor fps drops by the same factor, which the
+  # ~300 ms processing pipeline cannot notice anyway. Runtime-toggle via
+  # the "Camera Low Light" switch below.
+  low_light: false
+  # VTS multiplier for low-light mode (2-16). 4 -> VTS 4656 lines, max
+  # exposure ~132 ms at ~7.5 fps sensor rate.
+  low_light_vts_mult: 4
 
 # Runtime-adjustable controls (appear as HA entities)
 number:
@@ -166,6 +175,11 @@ switch:
       name: "Camera AE Lock"
     awb:
       name: "Camera Auto White Balance"
+    # Longer exposure in the dark (VTS x low_light_vts_mult). Sensor fps
+    # drops by the same factor - fine, the pipeline is slower than the
+    # sensor anyway. Turn off when the scene is bright again.
+    low_light:
+      name: "Camera Low Light"
 
 # PPA hardware downscale (runtime-switchable; flips fold into the PPA op
 # while scaling).

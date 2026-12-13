@@ -14,6 +14,7 @@ CONF_VERTICAL_FLIP = "vertical_flip"
 CONF_HORIZONTAL_FLIP = "horizontal_flip"
 CONF_AE_LOCK = "ae_lock"
 CONF_AWB = "awb"
+CONF_LOW_LIGHT = "low_light"
 
 P4CSICameraSwitch = p4_csi_camera_ns.class_(
     "P4CSICameraSwitch", switch.Switch, cg.Component
@@ -23,6 +24,7 @@ SWITCH_MODE_VERTICAL = 0
 SWITCH_MODE_HORIZONTAL = 1
 SWITCH_MODE_AE_LOCK = 2
 SWITCH_MODE_AWB = 3
+SWITCH_MODE_LOW_LIGHT = 4
 
 CONFIG_SCHEMA = cv.Schema(
     {
@@ -47,6 +49,11 @@ CONFIG_SCHEMA = cv.Schema(
             entity_category=ENTITY_CATEGORY_CONFIG,
             icon="mdi:white-balance-auto",
         ),
+        cv.Optional(CONF_LOW_LIGHT): switch.switch_schema(
+            P4CSICameraSwitch,
+            entity_category=ENTITY_CATEGORY_CONFIG,
+            icon="mdi:weather-night",
+        ),
     }
 )
 
@@ -59,6 +66,7 @@ async def to_code(config):
         (CONF_HORIZONTAL_FLIP, SWITCH_MODE_HORIZONTAL),
         (CONF_AE_LOCK, SWITCH_MODE_AE_LOCK),
         (CONF_AWB, SWITCH_MODE_AWB),
+        (CONF_LOW_LIGHT, SWITCH_MODE_LOW_LIGHT),
     ):
         if key in config:
             conf = config[key]

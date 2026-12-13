@@ -150,6 +150,7 @@ select:
 | Camera Horizontal Flip | Switch | Mirrors image horizontally (software, or PPA mirror while scaling) |
 | Camera AE Lock | Switch | Freeze exposure at current values |
 | Camera Auto White Balance | Switch | Toggle the gray-world AWB loop |
+| Camera Low Light | Switch | Multiply the sensor frame length (VTS × `low_light_vts_mult`) so the AE buys brightness with up to N× longer exposure instead of gain — less grain, slower sensor fps (~30/N) and more motion blur. Turn off when the scene brightens |
 
 All control entities have `entity_category: config` and appear under the device's configuration section.
 
@@ -167,6 +168,8 @@ All control entities have `entity_category: config` and appear under the device'
 | `sw_wb_r` / `sw_wb_g` / `sw_wb_b` | `1.0` | Software WB gains (warm start for AWB) |
 | `sw_awb` | `false` | Gray-world auto white balance on boot |
 | `ae_lock` | `false` | Freeze exposure on boot |
+| `low_light` | `false` | Low-light mode on boot (see the Camera Low Light switch) |
+| `low_light_vts_mult` | `4` | VTS multiplier for low-light mode (2–16); 4 → VTS 4656 lines, max exposure ~132 ms |
 | `scale` | `1.0` | Boot default for the Resolution Scale select (`0.75`/`0.5`/`0.25`) |
 | `dont_init_ldo` | `false` | Set `true` when a `mipi_dsi` display shares the board (the YAML `esp_ldo` channel then powers both MIPI PHYs) |
 | `reset_pin` / `power_pin` | — | GPIO for sensor reset/power (optional) |
@@ -226,6 +229,9 @@ Upstream base: [sullb/esphome-p4-csi-camera](https://github.com/sullb/esphome-p4
 **Resolution & framerate**
 - "Camera Resolution Scale" select (100/75/50/25%): PPA hardware scale-rotate-mirror by DMA; flips fold into the same op while scaling; V4L2 buffer returns to the sensor right after the PPA copy. 75/50/25% map to the exact 12/16, 8/16, 4/16 PPA steps.
 - "Camera Max Framerate" number (0.5–10 fps), applied live.
+
+**Low-light mode**
+- "Camera Low Light" switch (+ `low_light` / `low_light_vts_mult` YAML options): multiplies the sensor frame length (VTS, registers 0x380e/f) by the configured factor (default ×4 → 4656 lines, max exposure ~132 ms, sensor ~7.5 fps) so the AE buys dim-scene brightness with a longer exposure instead of analog + digital gain — cleaner shadow detail at the price of motion blur. Plumbs a new `ESP_CAM_SENSOR_VTS_VAL` sensor parameter through a private V4L2 CID (`V4L2_CID_CAMERA_SENSOR_VTS`); the driver derives the exposure maximum from the effective VTS, re-asserts it at every stream-on (a format re-apply would otherwise cancel it), and clamps exposure before any VTS shrink. The switch re-queries the exposure range so the AE climbs into the new ceiling on its own.
 
 **Display coexistence**
 - `dont_init_ldo` option: with a `mipi_dsi` display, the YAML `esp_ldo` channel becomes the single owner of MIPI-PHY power (LDO channel 3, both PHYs) instead of `esp_video` acquiring it and failing.
@@ -289,7 +295,7 @@ MIT — Use freely, attribution appreciated. The vendored IDF components under `
 Please do! Key areas that need attention:
 
 1. Error recovery: sensor disconnect/reconnect handling (currently a hang needs a reboot)
-2. Low-light exposure headroom: the sensor's AE registers are live, so the Linux-driver levers become real options — VTS extension (0x380e/f) trades framerate for up to ~4× longer exposure (the mainline driver exposes this as VBLANK, max 0xffff), and sensor-side digital gain (0x350a, 24-bit ×65536, up to ~16×) could serve as a third stage beyond the analog ceiling. 0x3503/0x5000 writes in the classic OV layout kill the sensor and must never be retried
+2. Low-light refinements: the VTS lever is implemented ("Camera Low Light"); future ideas — auto mode (the AE itself extends VTS when it runs out of sensor range, instead of the manual switch), anti-flicker exposure quantization (~10 ms multiples under 50 Hz mains), sensor-side digital gain (0x350a, 24-bit ×65536, up to ~16×) as a third stage beyond the analog ceiling. 0x3503/0x5000 writes in the classic OV layout kill the sensor and must never be retried
 3. Touchscreen sharing the sensor's SCCB pins (I2C GPIO7/8) — untested
 4. Runtime sensor-format changes (native smaller modes) are not implemented
 5. Validate `esp_ipa` tuning for OV02C10 beyond the shipped default JSON

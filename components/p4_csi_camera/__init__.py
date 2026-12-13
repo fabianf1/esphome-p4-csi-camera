@@ -36,6 +36,8 @@ CONF_SW_WB_G = "sw_wb_g"
 CONF_SW_WB_B = "sw_wb_b"
 CONF_SW_AWB = "sw_awb"
 CONF_AE_LOCK = "ae_lock"
+CONF_LOW_LIGHT = "low_light"
+CONF_LOW_LIGHT_VTS_MULT = "low_light_vts_mult"
 CONF_DONT_INIT_LDO = "dont_init_ldo"
 CONF_SCALE = "scale"
 
@@ -108,6 +110,16 @@ CONFIG_SCHEMA = (
             # AE-target register write is best-effort only - it has no
             # visible effect on rev1.3 boards.
             cv.Optional(CONF_AE_LOCK, default=False): cv.boolean,
+            # Boot state of the low-light mode (runtime-switchable via the
+            # "Low Light" switch entity). When enabled, the sensor's frame
+            # length is multiplied by low_light_vts_mult so the AE can use a
+            # proportionally longer exposure in the dark - far less grain
+            # than analog+digital gain, at the cost of sensor fps (~30/N).
+            # The processing pipeline needs ~300 ms per full frame anyway,
+            # so the slower sensor rate is normally invisible. Motion blur
+            # grows with the exposure; mains flicker can band.
+            cv.Optional(CONF_LOW_LIGHT, default=False): cv.boolean,
+            cv.Optional(CONF_LOW_LIGHT_VTS_MULT, default=4): cv.int_range(min=2, max=16),
             # Boot default for the resolution scale (runtime-switchable via
             # the "Resolution Scale" select entity). The PPA hardware
             # scaler does the resize by DMA; 0.75/0.5/0.25 are the exact
@@ -159,6 +171,8 @@ async def to_code(config):
     cg.add(var.set_sw_wb_b(config[CONF_SW_WB_B]))
     cg.add(var.set_sw_awb(config[CONF_SW_AWB]))
     cg.add(var.set_ae_lock(config[CONF_AE_LOCK]))
+    cg.add(var.set_low_light(config[CONF_LOW_LIGHT]))
+    cg.add(var.set_low_light_vts_mult(config[CONF_LOW_LIGHT_VTS_MULT]))
     cg.add(var.set_dont_init_ldo(config[CONF_DONT_INIT_LDO]))
     cg.add(var.set_scale(config[CONF_SCALE]))
 

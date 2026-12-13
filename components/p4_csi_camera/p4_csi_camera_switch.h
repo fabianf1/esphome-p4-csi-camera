@@ -14,6 +14,7 @@ enum SwitchMode : uint8_t {
   SWITCH_MODE_HORIZONTAL = 1,
   SWITCH_MODE_AE_LOCK = 2,
   SWITCH_MODE_AWB = 3,
+  SWITCH_MODE_LOW_LIGHT = 4,
 };
 
 class P4CSICameraSwitch : public switch_::Switch, public Component {
@@ -32,6 +33,9 @@ class P4CSICameraSwitch : public switch_::Switch, public Component {
         break;
       case SWITCH_MODE_AWB:
         state = this->camera_->get_sw_awb();
+        break;
+      case SWITCH_MODE_LOW_LIGHT:
+        state = this->camera_->get_low_light();
         break;
       case SWITCH_MODE_VERTICAL:
       default:
@@ -54,6 +58,9 @@ class P4CSICameraSwitch : public switch_::Switch, public Component {
         break;
       case SWITCH_MODE_AWB:
         this->camera_->set_sw_awb_runtime(state);
+        break;
+      case SWITCH_MODE_LOW_LIGHT:
+        this->camera_->set_low_light_runtime(state);
         break;
       case SWITCH_MODE_VERTICAL:
       default:

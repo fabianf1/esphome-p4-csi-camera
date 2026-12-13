@@ -120,6 +120,11 @@ typedef enum {
 #define ESP_CAM_SENSOR_CID_CLASS_MOTOR              6   /*!< Camera sensor (AF)motor control ID class */
 
 /**
+ * @brief Camera sensor user class's control ID
+ */
+#define ESP_CAM_SENSOR_VTS_VAL                      ESP_CAM_SENSOR_CLASS_ID(ESP_CAM_SENSOR_CID_CLASS_USER, 0x01)    /*!< Vertical frame length in lines (0x380e/f); exposure maximum derives from it (low-light mode) */
+
+/**
  * @brief Camera sensor default class's control ID
  */
 #define ESP_CAM_SENSOR_POWER                        ESP_CAM_SENSOR_CLASS_ID(ESP_CAM_SENSOR_CID_CLASS_DEFAULT, 0x01)    /*!< Controller camera sensor power */

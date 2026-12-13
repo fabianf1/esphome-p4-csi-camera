@@ -17,6 +17,8 @@
 
 // ISP control IDs / structs (V4L2_CID_USER_ESP_ISP_*, esp_video_isp_gamma_t, ...)
 #include "esp_video_isp_ioctl.h"
+// Private CIDs (V4L2_CID_CAMERA_SENSOR_VTS for the low-light mode)
+#include "esp_video_ioctl.h"
 // AGC lock/unlock for the manual AE controls
 #include "esp_video_isp_pipeline.h"
 
@@ -250,6 +252,116 @@ void P4CSICamera::set_sw_awb_runtime(bool awb) {
   // No state to reset: the gray-world loop warm-starts from the current
   // sw_wb_* gains on its next frame.
   ESP_LOGI(TAG, "Software auto white balance %s", awb ? "enabled (gray-world)" : "disabled");
+}
+
+// ---------------------------------------------------------------------------
+// Low-light mode: raise the sensor's frame length (VTS, 0x380e/f) so the AE
+// can buy brightness with a longer exposure instead of analog + digital
+// gain. The sensor frame rate drops by the same factor (~30 fps / N), which
+// is invisible in practice: the processing pipeline needs ~300 ms per full
+// frame, so it cannot consume more than ~3 fps anyway.
+//
+// Ordering: enabling grows the frame first, then the exposure range is
+// re-queried so the AE can climb past the old 1156-line ceiling. Disabling
+// must CLAMP the exposure below the new frame length BEFORE the VTS shrinks
+// (exposure >= frame length would overlap the next frame's readout and
+// corrupt the output); the driver clamps too, as a safety net.
+static constexpr int32_t OV02C10_TABLE_VTS = 1164;  // 2-lane 1080p table value
+static constexpr int32_t OV02C10_EXP_MARGIN = 8;    // lines kept hidden
+
+bool P4CSICamera::set_sensor_vts_(int vts) {
+  if (this->video_fd_ < 0) {
+    return false;
+  }
+  struct v4l2_ext_controls controls = {};
+  struct v4l2_ext_control control[1] = {};
+  controls.ctrl_class = V4L2_CID_CAMERA_CLASS;
+  controls.count = 1;
+  controls.controls = control;
+  control[0].id = V4L2_CID_CAMERA_SENSOR_VTS;
+  control[0].value = vts;
+  if (ioctl(this->video_fd_, VIDIOC_S_EXT_CTRLS, &controls) != 0) {
+    ESP_LOGW(TAG, "VTS write %d lines failed (errno=%d)", vts, errno);
+    return false;
+  }
+  return true;
+}
+
+void P4CSICamera::query_ae_ranges_() {
+  struct v4l2_query_ext_ctrl qctrl = {};
+  qctrl.id = V4L2_CID_EXPOSURE;
+  if (ioctl(this->video_fd_, VIDIOC_QUERY_EXT_CTRL, &qctrl) == 0 &&
+      qctrl.maximum > qctrl.minimum) {
+    this->ae_exp_min_ = qctrl.minimum;
+    this->ae_exp_max_ = qctrl.maximum;
+    qctrl.id = V4L2_CID_GAIN;
+    if (ioctl(this->video_fd_, VIDIOC_QUERY_EXT_CTRL, &qctrl) == 0 &&
+        qctrl.maximum >= qctrl.minimum) {
+      this->ae_gain_max_idx_ = qctrl.maximum;
+      this->ae_regs_ok_ = true;
+      ESP_LOGI(TAG, "Sensor AE registers: exposure [%ld..%ld] lines, gain menu [0..%ld] (1.0x-%.1fx)",
+               (long) this->ae_exp_min_, (long) this->ae_exp_max_,
+               (long) this->ae_gain_max_idx_,
+               (16.0f + this->ae_gain_max_idx_) / 16.0f);
+      return;
+    }
+  }
+  if (!this->ae_regs_ok_) {
+    ESP_LOGW(TAG, "Sensor exposure/gain registers unavailable - AE falls back to digital gain");
+  }
+}
+
+void P4CSICamera::set_low_light_runtime(bool low_light) {
+  if (!this->initialized_) {
+    // setup() applies the boot state; nothing sane to switch before that.
+    this->low_light_ = low_light;
+    return;
+  }
+  if (low_light == this->low_light_) {
+    return;
+  }
+  if (low_light) {
+    // ON: grow the frame length first (exposure range then re-queries
+    // larger), the AE climbs into it on its own.
+    const int vts = OV02C10_TABLE_VTS * this->low_light_vts_mult_;
+    if (!this->set_sensor_vts_(vts)) {
+      // State stays off; the switch entity will still show "on", which
+      // self-corrects on the next toggle. Failure here is not expected
+      // (same fd every other control write uses).
+      return;
+    }
+    this->low_light_ = true;
+    this->query_ae_ranges_();
+    // Sensor fps = pclk / (HTS * VTS) = 80 MHz / 2280 / VTS ~= 35090 / VTS
+    // (30.1 fps at the table VTS 1164).
+    ESP_LOGI(TAG, "Low light ON: VTS %d -> %d lines (x%d), max exposure %d lines (~%d ms), sensor ~%.1f fps",
+             (int) OV02C10_TABLE_VTS, vts, this->low_light_vts_mult_,
+             (int) (vts - OV02C10_EXP_MARGIN), (int) ((vts - OV02C10_EXP_MARGIN) * 28500 / 1000000),
+             35090.0f / vts);
+  } else {
+    // OFF: clamp the AE's exposure tracking below the new frame length
+    // BEFORE shrinking it (the AE loop may fire between the V4L2 write and
+    // the clamp otherwise).
+    const int new_max = OV02C10_TABLE_VTS - OV02C10_EXP_MARGIN;
+    if (this->ae_exp_lines_ > new_max) {
+      struct v4l2_ext_controls controls = {};
+      struct v4l2_ext_control control[1] = {};
+      controls.ctrl_class = V4L2_CID_CAMERA_CLASS;
+      controls.count = 1;
+      controls.controls = control;
+      control[0].id = V4L2_CID_EXPOSURE;
+      control[0].value = new_max;
+      if (ioctl(this->video_fd_, VIDIOC_S_EXT_CTRLS, &controls) == 0) {
+        this->ae_exp_lines_ = new_max;
+      }
+    }
+    if (!this->set_sensor_vts_(OV02C10_TABLE_VTS)) {
+      return;
+    }
+    this->low_light_ = false;
+    this->query_ae_ranges_();
+    ESP_LOGI(TAG, "Low light OFF: VTS back to %d lines, sensor ~30 fps", (int) OV02C10_TABLE_VTS);
+  }
 }
 
 void P4CSICamera::set_scale(float scale) {
@@ -556,30 +668,16 @@ void P4CSICamera::setup() {
   // Query the sensor's real exposure/gain ranges for the software AE loop
   // (the OV02C10 driver exposes coarse integration in lines and an analog
   // gain menu; esp_video maps both to V4L2 controls on the capture node).
-  {
-    struct v4l2_query_ext_ctrl qctrl = {};
-    qctrl.id = V4L2_CID_EXPOSURE;
-    if (ioctl(this->video_fd_, VIDIOC_QUERY_EXT_CTRL, &qctrl) == 0 &&
-        qctrl.maximum > qctrl.minimum) {
-      this->ae_exp_min_ = qctrl.minimum;
-      this->ae_exp_max_ = qctrl.maximum;
-      qctrl.id = V4L2_CID_GAIN;
-      if (ioctl(this->video_fd_, VIDIOC_QUERY_EXT_CTRL, &qctrl) == 0 &&
-          qctrl.maximum >= qctrl.minimum) {
-        this->ae_gain_max_idx_ = qctrl.maximum;
-        this->ae_regs_ok_ = true;
-        ESP_LOGI(TAG, "Sensor AE registers: exposure [%ld..%ld] lines, gain menu [0..%ld] (1.0x-%.1fx)",
-                 (long) this->ae_exp_min_, (long) this->ae_exp_max_, (long) this->ae_gain_max_idx_,
-                 (16.0f + this->ae_gain_max_idx_) / 16.0f);
-      }
-    }
-    if (!this->ae_regs_ok_) {
-      ESP_LOGW(TAG, "Sensor exposure/gain registers unavailable - AE falls back to digital gain");
-    }
+  this->query_ae_ranges_();
+
+  // Apply the boot-time low-light state (grows the sensor frame length so
+  // the AE's exposure ceiling rises with it; see set_low_light_runtime).
+  if (this->low_light_) {
+    this->set_low_light_runtime(true);
   }
 
   // Apply the boot-time AE state: the esp_ipa AGC is permanently disabled
-  // (proven to never issue writes - see set_ae_lock_runtime); the software
+  // (disabled keeps a single owner of the sensor registers); the software
   // AE loop owns exposure and is active whenever ae_lock_ is off.
   this->set_ae_lock_runtime(this->ae_lock_);
 
@@ -1240,6 +1338,10 @@ void P4CSICamera::dump_config() {
                 this->ae_regs_ok_ ? "two-stage (live sensor registers + digital residual)"
                                   : "digital gain fallback",
                 this->ae_target_, YESNO(this->ae_lock_));
+  ESP_LOGCONFIG(TAG, "  Low light: %s (VTS x%d = %d lines)",
+                YESNO(this->low_light_), this->low_light_vts_mult_,
+                this->low_light_ ? OV02C10_TABLE_VTS * this->low_light_vts_mult_
+                                 : (int) OV02C10_TABLE_VTS);
   ESP_LOGCONFIG(TAG, "  WB gains: r=%.2f g=%.2f b=%.2f, awb %s", this->sw_wb_r_, this->sw_wb_g_,
                 this->sw_wb_b_, this->sw_awb_ ? "AUTO (gray-world)" : "manual (static)");
   ESP_LOGCONFIG(TAG, "  Initialized: %s", this->initialized_ ? "YES" : "NO");

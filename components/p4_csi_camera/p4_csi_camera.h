@@ -124,9 +124,15 @@ class P4CSICamera : public camera::Camera {
   }
   // Boot-time AGC lock. Locked = exposure frozen (the AE loop stops
   // adjusting); unlocked = the software AE loop follows the AE target
-  // number. The esp_ipa AGC is permanently disabled either way (proven to
-  // never issue writes - see the hardware-AE trial).
+  // number. The esp_ipa AGC is permanently disabled either way (its old
+  // "never issues writes" verdict predates the log-visibility fix and is
+  // unproven either way; disabled keeps a single owner of the registers).
   void set_ae_lock(bool lock) { this->ae_lock_ = lock; }
+
+  // Boot-time low-light mode (see set_low_light_runtime). The multiplier is
+  // fixed at compile time; the switch entity only toggles the mode.
+  void set_low_light(bool low_light) { this->low_light_ = low_light; }
+  void set_low_light_vts_mult(int mult) { this->low_light_vts_mult_ = mult; }
 
   // Runtime setters (apply immediately via V4L2 if initialized)
   void set_jpeg_quality_runtime(uint8_t quality);
@@ -139,6 +145,14 @@ class P4CSICamera : public camera::Camera {
   // path that has no visible effect on this board, kept for best effort.
   void set_ae_lock_runtime(bool lock);
   void set_ae_target_runtime(int target);
+  // Low-light mode: multiplies the sensor frame length (VTS, 0x380e/f) so
+  // the AE can use a longer exposure instead of analog + digital gain -
+  // cleaner shadow detail at the cost of sensor fps (and motion blur).
+  // The processing pipeline (~300 ms per frame at full resolution) cannot
+  // consume more than ~3 fps anyway, so the sensor running slower is
+  // invisible in practice. Re-queries the sensor exposure range after the
+  // switch so the AE knows the new ceiling.
+  void set_low_light_runtime(bool low_light);
   // Runtime AWB toggle (switch entity). Restarting the loop is seamless: the
   // gray-world engine always warm-starts from the current sw_wb_* gains.
   void set_sw_awb_runtime(bool awb);
@@ -154,6 +168,7 @@ class P4CSICamera : public camera::Camera {
   float get_sw_gain() const { return this->sw_gain_; }
   uint32_t get_frame_count() const { return this->frame_count_; }
   bool get_ae_lock() const { return this->ae_lock_; }
+  bool get_low_light() const { return this->low_light_; }
   int get_ae_target() const { return this->ae_target_; }
 
   void setup() override;
@@ -214,15 +229,20 @@ class P4CSICamera : public camera::Camera {
   // itself, which is correct when no YAML esp_ldo channel exists.
   bool dont_init_ldo_{false};
   // Boot-time AGC lock. Unlocked (default): the software AE loop in loop()
-  // enforces the AE target number by trimming the software gain. Locked:
-  // exposure is frozen (software gain hold + sensor-side AGC disabled).
+  // enforces the AE target number. Locked: exposure is frozen (software
+  // gain hold + sensor-side AGC disabled).
   bool ae_lock_{false};
+  // Low-light mode (see set_low_light_runtime). Boot state + the VTS
+  // multiplier used when it is enabled.
+  bool low_light_{false};
+  int low_light_vts_mult_{4};
   // Two-stage software AE. Stage 1 writes the sensor's real exposure
-  // (0x3501/0x3502, lines) and analog-gain menu (0x3508) via V4L2 - but on
-  // rev1.3 silicon those writes are INERT (ACKed, image unmoved; forcing
-  // manual AEC/AGC mode kills the sensor; needs the datasheet). Stage 2
-  // (digital gain) takes the residual and is the effective actuator. The
-  // ranges below are queried from the driver at setup.
+  // (0x3501/0x3502, lines) and analog-gain menu (0x3508) via V4L2 - PROVEN
+  // LIVE on this part (2026-09-30: closed-loop convergence, clean
+  // readbacks, rev 0x43 as in mainline Linux). Stage 2 (digital gain)
+  // covers the residual past the sensor's ceiling. The ranges below are
+  // queried from the driver; query_ae_ranges_() re-queries them after a
+  // low-light VTS change (the exposure ceiling follows the frame length).
   bool ae_regs_ok_{false};
   int32_t ae_exp_min_{8};
   int32_t ae_exp_max_{1156};   // VTS 1164 - 8 margin (2-lane 1080p @30fps)
@@ -246,6 +266,15 @@ class P4CSICamera : public camera::Camera {
   void build_channel_luts_();
   // Single-channel gray-world AWB update (see loop()).
   void awb_step_(float target, float *gain);
+
+  // Query the sensor's exposure/gain control ranges over V4L2 and store
+  // them in ae_exp_min_/ae_exp_max_/ae_gain_max_idx_ (+ ae_regs_ok_). Runs
+  // once in setup() and again whenever the low-light switch changes the
+  // sensor's frame length (the exposure ceiling follows VTS).
+  void query_ae_ranges_();
+  // Program the sensor frame length (VTS in lines) via V4L2. Returns true
+  // when the write succeeded. table 1164 lines; see set_low_light_runtime.
+  bool set_sensor_vts_(int vts);
 
   // JPEG encoder. Output uses rotating slots: encode into a slot whose
   // lease is no longer held by any reader, and hand the lease to the

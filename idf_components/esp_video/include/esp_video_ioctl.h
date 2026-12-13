@@ -97,6 +97,7 @@ struct v4l2_sensor_format_enum {
 #define V4L2_CID_CAMERA_STATS           (V4L2_CID_CAMERA_CLASS_BASE + 41)
 #define V4L2_CID_CAMERA_GROUP           (V4L2_CID_CAMERA_CLASS_BASE + 42)
 #define V4L2_CID_MOTOR_START_TIME       (V4L2_CID_CAMERA_CLASS_BASE + 43)
+#define V4L2_CID_CAMERA_SENSOR_VTS      (V4L2_CID_CAMERA_CLASS_BASE + 44)  /*!< Sensor frame length in lines (ESP_CAM_SENSOR_VTS_VAL); low-light exposure extension */
 
 /**
  * @brief Use this class to call esp_cam_sensor ioctl commands directly, this is only

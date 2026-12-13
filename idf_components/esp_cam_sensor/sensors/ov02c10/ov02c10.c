@@ -99,7 +99,10 @@
             .hts = 2280,
             .exp_def = 0x46c,
             .gain_def = 0x100,
-            .tline_ns = 22222,
+            /* hts / pclk = 2280 / 80 MHz = 28.5 us (the old 22222 did not
+             * match this format's timing; only the esp_ipa AGC conversion
+             * path consumes it) */
+            .tline_ns = 28500,
             .bayer_type = ESP_CAM_SENSOR_BAYER_GBRG,
         }
     },
@@ -253,19 +256,17 @@ static const esp_cam_sensor_format_t ov02c10_format_info[] = {
      return ret;
  }
 
-/* AE-register readback diagnostics. The mainline Linux ov02c10 driver drives
- * these same registers manually (exposure 0x3501/0x3502, analog gain 0x3508/
- * 0x3509) with the same vendor table values - 0x5000 = 0xfd and no 0x3503
- * write anywhere - so manual writes are proven on Intel's silicon. On our
- * part the writes ACK but the image does not move. These readbacks split the
- * remaining explanations: values drifting back on their own -> something
- * rewrites them (stream toggle / format re-apply); values sticking while the
- * image stays inert -> the register map differs on this revision or an
- * unknown gate applies. */
+/* AE-register readback diagnostics, routed through ov02c10_diag_log (the
+ * only channel that reaches the ESPHome console). Registers are proven live
+ * on this part (2026-09-30: closed-loop convergence, clean readbacks, rev
+ * 0x43); these dumps remain as a silent watchdog - they only speak at
+ * stream toggles (repeats mean stream churn; table defaults exposure
+ * 0x046c / analog 0x0800 mean our writes were wiped) and on any drift. */
 static void ov02c10_log_ae_regs(esp_cam_sensor_device_t *dev, const char *when)
 {
     uint8_t exp_h = 0, exp_l = 0, again_h = 0, again_l = 0;
     uint8_t dgain_h = 0, dgain_m = 0, dgain_l = 0;
+    uint8_t vts_h = 0, vts_l = 0;
     esp_err_t ret = ov02c10_read(dev->sccb_handle, 0x3501, &exp_h);
     ret |= ov02c10_read(dev->sccb_handle, 0x3502, &exp_l);
     ret |= ov02c10_read(dev->sccb_handle, 0x3508, &again_h);
@@ -273,16 +274,55 @@ static void ov02c10_log_ae_regs(esp_cam_sensor_device_t *dev, const char *when)
     ret |= ov02c10_read(dev->sccb_handle, 0x350a, &dgain_h);
     ret |= ov02c10_read(dev->sccb_handle, 0x350b, &dgain_m);
     ret |= ov02c10_read(dev->sccb_handle, 0x350c, &dgain_l);
+    ret |= ov02c10_read(dev->sccb_handle, 0x380e, &vts_h);
+    ret |= ov02c10_read(dev->sccb_handle, 0x380f, &vts_l);
     if (ret == ESP_OK) {
-        ov02c10_diag_log("AE regs %s: exposure 0x%02x%02x, analog 0x%02x%02x, digital 0x%02x%02x%02x",
+        ov02c10_diag_log("AE regs %s: exposure 0x%02x%02x, analog 0x%02x%02x, digital 0x%02x%02x%02x, vts 0x%02x%02x",
                  when, (unsigned)exp_h, (unsigned)exp_l,
                  (unsigned)again_h, (unsigned)again_l,
-                 (unsigned)dgain_h, (unsigned)dgain_m, (unsigned)dgain_l);
+                 (unsigned)dgain_h, (unsigned)dgain_m, (unsigned)dgain_l,
+                 (unsigned)vts_h, (unsigned)vts_l);
     } else {
         ov02c10_diag_log("AE regs %s: readback failed", when);
     }
 }
  
+/* Low-light mode support: runtime VTS override. The format tables are const
+ * (rodata), so the runtime frame length lives here; 0 = use the table value.
+ * Raising VTS (0x380e/f) lengthens the frame and with it the maximum
+ * exposure (VTS - margin) - the same lever the mainline Linux driver
+ * exposes as V4L2_CID_VBLANK. set_format rewrites the whole register table
+ * (including VTS), so set_stream(1) re-asserts the override. */
+static uint16_t ov02c10_runtime_vts = 0;
+
+static uint16_t ov02c10_table_vts(esp_cam_sensor_device_t *dev)
+{
+    if (dev->cur_format != NULL && dev->cur_format->isp_info != NULL) {
+        return (uint16_t) dev->cur_format->isp_info->isp_v1_info.vts;
+    }
+    return 1164;
+}
+
+static uint16_t ov02c10_effective_vts(esp_cam_sensor_device_t *dev)
+{
+    return ov02c10_runtime_vts ? ov02c10_runtime_vts : ov02c10_table_vts(dev);
+}
+
+static esp_err_t ov02c10_write_vts(esp_cam_sensor_device_t *dev, uint16_t vts)
+{
+    esp_err_t ret = ov02c10_write(dev->sccb_handle, 0x380e, (uint8_t)(vts >> 8));
+    ret |= ov02c10_write(dev->sccb_handle, 0x380f, (uint8_t)(vts & 0xff));
+    uint8_t rb_h = 0, rb_l = 0;
+    if (ret == ESP_OK &&
+        ov02c10_read(dev->sccb_handle, 0x380e, &rb_h) == ESP_OK &&
+        ov02c10_read(dev->sccb_handle, 0x380f, &rb_l) == ESP_OK &&
+        (uint16_t)(((uint16_t)rb_h << 8) | rb_l) != vts) {
+        ov02c10_diag_log("vts write 0x%04x read back 0x%02x%02x",
+                         (unsigned)vts, (unsigned)rb_h, (unsigned)rb_l);
+    }
+    return ret;
+}
+
  static esp_err_t ov02c10_set_stream(esp_cam_sensor_device_t *dev, int enable)
  {
      esp_err_t ret;
@@ -294,21 +334,26 @@ static void ov02c10_log_ae_regs(esp_cam_sensor_device_t *dev, const char *when)
      } else {
          val |= OV02C10_MIPI_CTRL00_CLOCK_LANE_GATE | OV02C10_MIPI_CTRL00_CLOCK_LANE_DISABLE;
      }
- 
+
      ret = ov02c10_write(dev->sccb_handle, 0x4800, CONFIG_CAMERA_OV02C10_CSI_LINESYNC_ENABLE ? 0x64 : 0x00);
      ESP_RETURN_ON_FALSE(ret == ESP_OK, ret, TAG, "write pad out failed");
- 
+
  #if CONFIG_CAMERA_OV02C10_ISP_AF_ENABLE
      ret = ov02c10_write(dev->sccb_handle, 0x3002, enable ? 0x01 : 0x00);
      ESP_RETURN_ON_FALSE(ret == ESP_OK, ret, TAG, "write pad out failed");
- 
+
      ret = ov02c10_write(dev->sccb_handle, 0x3010, enable ? 0x01 : 0x00);
      ESP_RETURN_ON_FALSE(ret == ESP_OK, ret, TAG, "write pad out failed");
- 
+
      ret = ov02c10_write(dev->sccb_handle, 0x300D, enable ? 0x01 : 0x00);
      ESP_RETURN_ON_FALSE(ret == ESP_OK, ret, TAG, "write pad out failed");
  #endif
- 
+
+     if (enable && ov02c10_runtime_vts && ov02c10_runtime_vts != ov02c10_table_vts(dev)) {
+         ret = ov02c10_write_vts(dev, ov02c10_runtime_vts);
+         ESP_RETURN_ON_FALSE(ret == ESP_OK, ret, TAG, "write vts failed");
+     }
+
      ret = ov02c10_write(dev->sccb_handle, 0x0100, enable ? 0x01 : 0x00);
      ESP_RETURN_ON_FALSE(ret == ESP_OK, ret, TAG, "write pad out failed");
 
@@ -460,21 +505,27 @@ static esp_err_t ov02c10_set_exposure(esp_cam_sensor_device_t *dev, int lines)
          qdesc->default_value = 0;
          break;
     case ESP_CAM_SENSOR_EXPOSURE_VAL:
-        /* Real integration time in lines (16-bit 0x3501/0x3502). The
-         * esp_ipa AGC sends microseconds; esp_video converts them with
-         * tline_ns and clamps to [minimum, maximum]. Bound the long side
-         * by VTS minus the margin so exposure never overlaps the next
-         * frame's readout. */
+        /* Real integration time in lines (16-bit 0x3501/0x3502). Bound the
+         * long side by the EFFECTIVE VTS (table value, or the low-light
+         * runtime override) minus the margin, so exposure never overlaps
+         * the next frame's readout. esp_video enforces this range on every
+         * V4L2 write. */
         qdesc->type = ESP_CAM_SENSOR_PARAM_TYPE_NUMBER;
         qdesc->number.minimum = OV02C10_EXP_MIN_MARGIN;
-        if (dev->cur_format != NULL && dev->cur_format->isp_info != NULL) {
-            qdesc->number.maximum = dev->cur_format->isp_info->isp_v1_info.vts
-                                    - OV02C10_EXP_MIN_MARGIN;
-        } else {
-            qdesc->number.maximum = 1164 - OV02C10_EXP_MIN_MARGIN;
-        }
+        qdesc->number.maximum = ov02c10_effective_vts(dev) - OV02C10_EXP_MIN_MARGIN;
         qdesc->number.step = 1;
         qdesc->default_value = OV02C10_EXP_DEFAULT;
+        break;
+    case ESP_CAM_SENSOR_VTS_VAL:
+        /* Frame length in lines (0x380e/f). Never below the format table's
+         * value - shorter frames would break the readout timing. Upper
+         * bound matches the register width (mainline Linux uses the same
+         * VTS_MAX). */
+        qdesc->type = ESP_CAM_SENSOR_PARAM_TYPE_NUMBER;
+        qdesc->number.minimum = ov02c10_table_vts(dev);
+        qdesc->number.maximum = 0xffff;
+        qdesc->number.step = 1;
+        qdesc->default_value = ov02c10_table_vts(dev);
         break;
     case ESP_CAM_SENSOR_GAIN:
         /* Analog gain as an integer menu: index i -> user value 0x10+i
@@ -521,6 +572,45 @@ static esp_err_t ov02c10_set_exposure(esp_cam_sensor_device_t *dev, int lines)
          int *value = (int *)arg;
 
          ret = ov02c10_set_exposure(dev, *value);
+         break;
+     }
+     case ESP_CAM_SENSOR_VTS_VAL: {
+         int *value = (int *)arg;
+         uint16_t vts = (uint16_t) *value;
+
+         /* Caller (esp_video) range-checks against query_para_desc, but the
+          * table VTS is the floor regardless. When VTS shrinks, exposure
+          * must not be left above the new frame length - clamp the register
+          * first (the ESPHome side also sequences this; here it is a safety
+          * net for any caller). */
+         if (vts < ov02c10_table_vts(dev)) {
+             ret = ESP_ERR_INVALID_ARG;
+             break;
+         }
+         uint16_t new_max = (uint16_t)(vts - OV02C10_EXP_MIN_MARGIN);
+         uint8_t cur_h = 0, cur_l = 0;
+         if (ov02c10_read(dev->sccb_handle, 0x3501, &cur_h) == ESP_OK &&
+             ov02c10_read(dev->sccb_handle, 0x3502, &cur_l) == ESP_OK) {
+             uint16_t cur = (uint16_t)(((uint16_t)cur_h << 8) | cur_l);
+             if (cur > new_max) {
+                 ov02c10_write(dev->sccb_handle, 0x3501, (uint8_t)(new_max >> 8));
+                 ov02c10_write(dev->sccb_handle, 0x3502, (uint8_t)(new_max & 0xff));
+                 ov02c10_last_exp_written = new_max;  /* keep drift check quiet */
+                 ov02c10_diag_log("vts shrink: exposure clamped 0x%04x -> 0x%04x",
+                                  (unsigned)cur, (unsigned)new_max);
+             }
+         }
+         if (vts == ov02c10_table_vts(dev)) {
+             ov02c10_runtime_vts = 0;  /* back to the table value */
+         } else {
+             ov02c10_runtime_vts = vts;
+         }
+         ret = ov02c10_write_vts(dev, ov02c10_effective_vts(dev));
+         if (ret == ESP_OK) {
+             ov02c10_diag_log("vts set to 0x%04x (max exposure %u lines)",
+                              (unsigned)ov02c10_effective_vts(dev),
+                              (unsigned)(ov02c10_effective_vts(dev) - OV02C10_EXP_MIN_MARGIN));
+         }
          break;
      }
      case ESP_CAM_SENSOR_GAIN: {

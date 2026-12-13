@@ -47,6 +47,11 @@ static const struct control_map s_sensor_control_map_table[] = {
         .name = "Exposure",
     },
     {
+        .esp_cam_priv_id = ESP_CAM_SENSOR_VTS_VAL,
+        .v4l2_id = V4L2_CID_CAMERA_SENSOR_VTS,
+        .name = "Sensor Frame Length (VTS)",
+    },
+    {
         .esp_cam_priv_id = ESP_CAM_SENSOR_STATS,
         .v4l2_id = V4L2_CID_CAMERA_STATS,
         .name = "Sensor Statistics",
