@@ -1,5 +1,7 @@
 # ESPHome ESP32-P4 MIPI CSI Camera Component
 
+> **Experimental, heavily vibe-coded project.** Treat every feature as a work in progress and validate it against your own board, ESPHome version, and use case.
+
 An ESPHome external component that adds MIPI CSI camera support for ESP32-P4 boards with the OV02C10 sensor. This is a heavily extended fork of [sullb/esphome-p4-csi-camera](https://github.com/sullb/esphome-p4-csi-camera) — see **[Changes since the upstream version](#changes-since-the-upstream-version)** below for everything that is different.
 
 ## What Works
