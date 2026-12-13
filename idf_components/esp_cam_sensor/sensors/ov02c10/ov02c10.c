@@ -7,6 +7,7 @@
  */
 
  #include <string.h>
+#include <stdarg.h>
  #include <freertos/FreeRTOS.h>
  #include <freertos/task.h>
  #include "driver/gpio.h"
@@ -25,7 +26,18 @@
  
  #define OV02C10_PID         0x5602
  #define OV02C10_SENSOR_NAME "OV02C10"
- #define OV02C10_AE_TARGET_DEFAULT (0x50)
+ /* Real hardware exposure control (register encodings per the upstream
+  * Linux driver, drivers/media/i2c/ov02c10.c):
+  *   - coarse integration: 16-bit at 0x3501 (high) / 0x3502 (low), in lines
+  *   - analog gain: user value 0x10-0xf8 written as val<<4 to 16-bit
+  *     0x3508; gain multiplier = val / 16 (0x10 = 1.0x ... 0xf8 = 15.5x)
+  * The old "AE target" path (0x3a0f-era OV5640 registers) never existed on
+  * this sensor and was removed - see ov02c10_set_exposure(). */
+ #define OV02C10_EXP_DEFAULT    (0x46c)  /* matches the format init tables */
+ #define OV02C10_EXP_MIN_MARGIN (8)      /* lines kept hidden per frame */
+ #define OV02C10_GAIN_MIN_VAL   (0x10)   /* 1.0x */
+ #define OV02C10_GAIN_MAX_VAL   (0xf8)   /* 15.5x */
+ #define OV02C10_GAIN_MENU_COUNT (OV02C10_GAIN_MAX_VAL - OV02C10_GAIN_MIN_VAL + 1)
  
  #ifndef portTICK_RATE_MS
  #define portTICK_RATE_MS portTICK_PERIOD_MS
@@ -34,6 +46,23 @@
  #define OV02C10_SUPPORT_NUM CONFIG_CAMERA_OV02C10_MAX_SUPPORT
  
  static const char *TAG = "ov02c10";
+
+ /* Diagnostics sink. ESP_LOGx from IDF components never reaches the console
+  * in ESPHome builds - verified 2026-09-30: ERROR-level strings present in
+  * the flashed ELF, zero output (ESPHome silences the IDF log sink at
+  * runtime, and sdkconfig CONFIG_LOG_MAXIMUM_LEVEL overrides get dropped by
+  * its regeneration). The ESPHome component therefore overrides this weak
+  * symbol with a strong definition that routes into ESPHome's own logger;
+  * bare-IDF builds fall back to ESP_LOGE here. */
+ __attribute__((weak)) void ov02c10_diag_log(const char *fmt, ...)
+ {
+     char buf[192];
+     va_list ap;
+     va_start(ap, fmt);
+     vsnprintf(buf, sizeof(buf), fmt, ap);
+     va_end(ap);
+     ESP_LOGE(TAG, "%s", buf);
+ }
  
  static const esp_cam_sensor_isp_info_t ov02c10_isp_info[] = {
      {
@@ -211,9 +240,48 @@ static const esp_cam_sensor_format_t ov02c10_format_info[] = {
      uint16_t pid = (pid_h << 8) | pid_l;
      if (pid) {
          id->pid = pid;
+         /* Third ID byte (0x300c): mainline Linux expects 0x560243, i.e. rev
+          * 0x43. A different revision byte would mean the register map may
+          * differ from every public driver - worth knowing before trusting
+          * any 0x35xx write. */
+         uint8_t rev = 0;
+         if (ov02c10_read(dev->sccb_handle, 0x300c, &rev) == ESP_OK) {
+             ov02c10_diag_log("OV02C10 id 0x%04x rev 0x%02x (mainline Linux expects 0x43)",
+                      (unsigned)pid, (unsigned)rev);
+         }
      }
      return ret;
  }
+
+/* AE-register readback diagnostics. The mainline Linux ov02c10 driver drives
+ * these same registers manually (exposure 0x3501/0x3502, analog gain 0x3508/
+ * 0x3509) with the same vendor table values - 0x5000 = 0xfd and no 0x3503
+ * write anywhere - so manual writes are proven on Intel's silicon. On our
+ * part the writes ACK but the image does not move. These readbacks split the
+ * remaining explanations: values drifting back on their own -> something
+ * rewrites them (stream toggle / format re-apply); values sticking while the
+ * image stays inert -> the register map differs on this revision or an
+ * unknown gate applies. */
+static void ov02c10_log_ae_regs(esp_cam_sensor_device_t *dev, const char *when)
+{
+    uint8_t exp_h = 0, exp_l = 0, again_h = 0, again_l = 0;
+    uint8_t dgain_h = 0, dgain_m = 0, dgain_l = 0;
+    esp_err_t ret = ov02c10_read(dev->sccb_handle, 0x3501, &exp_h);
+    ret |= ov02c10_read(dev->sccb_handle, 0x3502, &exp_l);
+    ret |= ov02c10_read(dev->sccb_handle, 0x3508, &again_h);
+    ret |= ov02c10_read(dev->sccb_handle, 0x3509, &again_l);
+    ret |= ov02c10_read(dev->sccb_handle, 0x350a, &dgain_h);
+    ret |= ov02c10_read(dev->sccb_handle, 0x350b, &dgain_m);
+    ret |= ov02c10_read(dev->sccb_handle, 0x350c, &dgain_l);
+    if (ret == ESP_OK) {
+        ov02c10_diag_log("AE regs %s: exposure 0x%02x%02x, analog 0x%02x%02x, digital 0x%02x%02x%02x",
+                 when, (unsigned)exp_h, (unsigned)exp_l,
+                 (unsigned)again_h, (unsigned)again_l,
+                 (unsigned)dgain_h, (unsigned)dgain_m, (unsigned)dgain_l);
+    } else {
+        ov02c10_diag_log("AE regs %s: readback failed", when);
+    }
+}
  
  static esp_err_t ov02c10_set_stream(esp_cam_sensor_device_t *dev, int enable)
  {
@@ -243,8 +311,13 @@ static const esp_cam_sensor_format_t ov02c10_format_info[] = {
  
      ret = ov02c10_write(dev->sccb_handle, 0x0100, enable ? 0x01 : 0x00);
      ESP_RETURN_ON_FALSE(ret == ESP_OK, ret, TAG, "write pad out failed");
- 
+
      dev->stream_status = enable;
+
+     /* Table defaults are exposure 0x046c / analog 0x0800 (8x); a dump that
+      * repeats at times other than bring-up means the stream is being
+      * toggled, and values back at defaults mean our writes were wiped. */
+     ov02c10_log_ae_regs(dev, enable ? "after stream-on" : "after stream-off");
  
      ESP_LOGD(TAG, "Stream=%d", enable);
      return ret;
@@ -260,31 +333,119 @@ static const esp_cam_sensor_format_t ov02c10_format_info[] = {
      return ov02c10_set_reg_bits(dev->sccb_handle, 0x3820, 1, 1, enable ? 0x01 : 0x00);
  }
  
- static esp_err_t ov02c10_set_AE_target(esp_cam_sensor_device_t *dev, int target)
+/* Last values this driver wrote, for drift detection. 0xffff = never. */
+static uint16_t ov02c10_last_exp_written = 0xffff;
+static uint16_t ov02c10_last_gain_written = 0xffff;
+
+static esp_err_t ov02c10_set_exposure(esp_cam_sensor_device_t *dev, int lines)
+{
+    /* Coarse integration: 16-bit register at 0x3501 (high) / 0x3502 (low),
+     * unit = lines. esp_video's ISP pipeline converts the esp_ipa AGC's
+     * exposure time to lines using tline_ns from our isp_info and clamps
+     * to the range advertised in query_para_desc. */
+    esp_err_t ret = ESP_OK;
+
+    if (lines < 0) {
+        lines = 0;
+    }
+    uint8_t exp_h = (uint8_t)(lines >> 8);
+    uint8_t exp_l = (uint8_t)(lines & 0xff);
+
+    /* Diagnostic: if the register no longer holds what we last wrote, some
+     * other agent rewrote it since. That would explain ACKed-but-inert
+     * writes without invoking a silicon quirk at all. */
+    uint8_t cur_h = 0, cur_l = 0;
+    if (ov02c10_last_exp_written != 0xffff &&
+        ov02c10_read(dev->sccb_handle, 0x3501, &cur_h) == ESP_OK &&
+        ov02c10_read(dev->sccb_handle, 0x3502, &cur_l) == ESP_OK) {
+        uint16_t cur = ((uint16_t)cur_h << 8) | cur_l;
+        if (cur != ov02c10_last_exp_written) {
+            ov02c10_diag_log("exposure drifted: wrote 0x%04x, reads 0x%04x - something rewrites it",
+                     (unsigned)ov02c10_last_exp_written, (unsigned)cur);
+        }
+    }
+
+    ret |= ov02c10_write(dev->sccb_handle, 0x3501, exp_h);
+    ret |= ov02c10_write(dev->sccb_handle, 0x3502, exp_l);
+
+    if (ov02c10_read(dev->sccb_handle, 0x3501, &cur_h) == ESP_OK &&
+        ov02c10_read(dev->sccb_handle, 0x3502, &cur_l) == ESP_OK) {
+        if (cur_h != exp_h || cur_l != exp_l) {
+            ov02c10_diag_log("exposure write 0x%02x%02x read back 0x%02x%02x",
+                     (unsigned)exp_h, (unsigned)exp_l, (unsigned)cur_h, (unsigned)cur_l);
+        }
+        ov02c10_last_exp_written = ((uint16_t)cur_h << 8) | cur_l;
+    }
+
+    return ret;
+}
+
+ /* Analog gain: the menu INDEX arrives here (esp_video maps ENUMERATION
+  * param descs to V4L2 integer menus and passes the index back). Index i
+  * corresponds to user gain value (0x10 + i), written as val<<4 into the
+  * 16-bit register at 0x3508; multiplier = (0x10 + i) / 16. */
+ static esp_err_t ov02c10_set_gain(esp_cam_sensor_device_t *dev, int index)
  {
      esp_err_t ret = ESP_OK;
-     /* stable in high */
-     int fast_high, fast_low;
-     int AE_low = target * 23 / 25;  /* 0.92 */
-     int AE_high = target * 27 / 25; /* 1.08 */
- 
-     fast_high = AE_high << 1;
-     if (fast_high > 255) {
-         fast_high = 255;
+     int val = OV02C10_GAIN_MIN_VAL + index;
+     uint16_t reg16 = (uint16_t)(val << 4);
+     uint8_t again_h = (uint8_t)(reg16 >> 8);
+     uint8_t again_l = (uint8_t)(reg16 & 0xff);
+
+     /* Same drift/readback diagnostics as the exposure setter. */
+     uint8_t cur_h = 0, cur_l = 0;
+     if (ov02c10_last_gain_written != 0xffff &&
+         ov02c10_read(dev->sccb_handle, 0x3508, &cur_h) == ESP_OK &&
+         ov02c10_read(dev->sccb_handle, 0x3509, &cur_l) == ESP_OK) {
+         uint16_t cur = ((uint16_t)cur_h << 8) | cur_l;
+         if (cur != ov02c10_last_gain_written) {
+             ov02c10_diag_log("analog gain drifted: wrote 0x%04x, reads 0x%04x - something rewrites it",
+                      (unsigned)ov02c10_last_gain_written, (unsigned)cur);
+         }
      }
- 
-     fast_low = AE_low >> 1;
- 
-     ret |= ov02c10_write(dev->sccb_handle, 0x3a0f, AE_high);
-     ret |= ov02c10_write(dev->sccb_handle, 0x3a10, AE_low);
-     ret |= ov02c10_write(dev->sccb_handle, 0x3a1b, AE_high);
-     ret |= ov02c10_write(dev->sccb_handle, 0x3a1e, AE_low);
-     ret |= ov02c10_write(dev->sccb_handle, 0x3a11, fast_high);
-     ret |= ov02c10_write(dev->sccb_handle, 0x3a1f, fast_low);
- 
+
+     ret |= ov02c10_write(dev->sccb_handle, 0x3508, again_h);
+     ret |= ov02c10_write(dev->sccb_handle, 0x3509, again_l);
+
+     if (ov02c10_read(dev->sccb_handle, 0x3508, &cur_h) == ESP_OK &&
+         ov02c10_read(dev->sccb_handle, 0x3509, &cur_l) == ESP_OK) {
+         if (cur_h != again_h || cur_l != again_l) {
+             ov02c10_diag_log("analog gain write 0x%02x%02x read back 0x%02x%02x",
+                      (unsigned)again_h, (unsigned)again_l, (unsigned)cur_h, (unsigned)cur_l);
+         }
+         ov02c10_last_gain_written = ((uint16_t)cur_h << 8) | cur_l;
+     }
+
      return ret;
  }
- 
+
+ /* Gain menu values as seen by esp_video's pipeline: it searches this
+  * table (by ratio against the first entry = 1.0x) for the esp_ipa AGC's
+  * requested gain. Entry i = (0x10 + i) << 4, i.e. the raw 16-bit register
+  * value; menu value / 256 = the gain multiplier. Monotonically increasing,
+  * as the binary search requires. */
+ static const uint32_t ov02c10_gain_menu[OV02C10_GAIN_MENU_COUNT] = {
+     256, 272, 288, 304, 320, 336, 352, 368, 384, 400, 416, 432,
+     448, 464, 480, 496, 512, 528, 544, 560, 576, 592, 608, 624,
+     640, 656, 672, 688, 704, 720, 736, 752, 768, 784, 800, 816,
+     832, 848, 864, 880, 896, 912, 928, 944, 960, 976, 992, 1008,
+     1024, 1040, 1056, 1072, 1088, 1104, 1120, 1136, 1152, 1168, 1184, 1200,
+     1216, 1232, 1248, 1264, 1280, 1296, 1312, 1328, 1344, 1360, 1376, 1392,
+     1408, 1424, 1440, 1456, 1472, 1488, 1504, 1520, 1536, 1552, 1568, 1584,
+     1600, 1616, 1632, 1648, 1664, 1680, 1696, 1712, 1728, 1744, 1760, 1776,
+     1792, 1808, 1824, 1840, 1856, 1872, 1888, 1904, 1920, 1936, 1952, 1968,
+     1984, 2000, 2016, 2032, 2048, 2064, 2080, 2096, 2112, 2128, 2144, 2160,
+     2176, 2192, 2208, 2224, 2240, 2256, 2272, 2288, 2304, 2320, 2336, 2352,
+     2368, 2384, 2400, 2416, 2432, 2448, 2464, 2480, 2496, 2512, 2528, 2544,
+     2560, 2576, 2592, 2608, 2624, 2640, 2656, 2672, 2688, 2704, 2720, 2736,
+     2752, 2768, 2784, 2800, 2816, 2832, 2848, 2864, 2880, 2896, 2912, 2928,
+     2944, 2960, 2976, 2992, 3008, 3024, 3040, 3056, 3072, 3088, 3104, 3120,
+     3136, 3152, 3168, 3184, 3200, 3216, 3232, 3248, 3264, 3280, 3296, 3312,
+     3328, 3344, 3360, 3376, 3392, 3408, 3424, 3440, 3456, 3472, 3488, 3504,
+     3520, 3536, 3552, 3568, 3584, 3600, 3616, 3632, 3648, 3664, 3680, 3696,
+     3712, 3728, 3744, 3760, 3776, 3792, 3808, 3824, 3840, 3856, 3872, 3888,
+     3904, 3920, 3936, 3952, 3968
+ };
  
  static esp_err_t ov02c10_query_para_desc(esp_cam_sensor_device_t *dev, esp_cam_sensor_param_desc_t *qdesc)
  {
@@ -299,20 +460,31 @@ static const esp_cam_sensor_format_t ov02c10_format_info[] = {
          qdesc->default_value = 0;
          break;
     case ESP_CAM_SENSOR_EXPOSURE_VAL:
+        /* Real integration time in lines (16-bit 0x3501/0x3502). The
+         * esp_ipa AGC sends microseconds; esp_video converts them with
+         * tline_ns and clamps to [minimum, maximum]. Bound the long side
+         * by VTS minus the margin so exposure never overlaps the next
+         * frame's readout. */
         qdesc->type = ESP_CAM_SENSOR_PARAM_TYPE_NUMBER;
-        qdesc->number.minimum = 2;
-        /* This "exposure" is really the sensor's internal AE target (aim
-         * luma, 0-255). The esp_ipa AGC treats it as integration time and
-         * drives it to the reported maximum; near the top (like 235) the
-         * internal AE pins max gain/integration and hunts in dim light,
-         * which shows up as banding in the image. Cap the range so the
-         * IPA settles the sensor at a bright-but-stable aim point. */
-        qdesc->number.maximum = 128;
+        qdesc->number.minimum = OV02C10_EXP_MIN_MARGIN;
+        if (dev->cur_format != NULL && dev->cur_format->isp_info != NULL) {
+            qdesc->number.maximum = dev->cur_format->isp_info->isp_v1_info.vts
+                                    - OV02C10_EXP_MIN_MARGIN;
+        } else {
+            qdesc->number.maximum = 1164 - OV02C10_EXP_MIN_MARGIN;
+        }
         qdesc->number.step = 1;
-        /* Was 0, which is below `minimum` and gets clamped to the floor by
-         * esp_video's ISP pipeline, leaving the AE target at its darkest
-         * setting. Use the same default the driver applies in set_format(). */
-        qdesc->default_value = OV02C10_AE_TARGET_DEFAULT;
+        qdesc->default_value = OV02C10_EXP_DEFAULT;
+        break;
+    case ESP_CAM_SENSOR_GAIN:
+        /* Analog gain as an integer menu: index i -> user value 0x10+i
+         * (multiplier (0x10+i)/16), values in ov02c10_gain_menu. esp_video
+         * maps this to a V4L2 integer menu and hands the index back to
+         * set_para_value. */
+        qdesc->type = ESP_CAM_SENSOR_PARAM_TYPE_ENUMERATION;
+        qdesc->enumeration.count = OV02C10_GAIN_MENU_COUNT;
+        qdesc->enumeration.elements = ov02c10_gain_menu;
+        qdesc->default_value = 0;  /* 1.0x */
         break;
      default: {
          ESP_LOGI(TAG, "id=%"PRIx32" is not supported", qdesc->id);
@@ -347,8 +519,14 @@ static const esp_cam_sensor_format_t ov02c10_format_info[] = {
      }
      case ESP_CAM_SENSOR_EXPOSURE_VAL: {
          int *value = (int *)arg;
- 
-         ret = ov02c10_set_AE_target(dev, *value);
+
+         ret = ov02c10_set_exposure(dev, *value);
+         break;
+     }
+     case ESP_CAM_SENSOR_GAIN: {
+         int *value = (int *)arg;
+
+         ret = ov02c10_set_gain(dev, *value);
          break;
      }
      default: {
@@ -529,8 +707,8 @@ static const esp_cam_sensor_format_t ov02c10_format_info[] = {
      ret = ov02c10_write_array(dev->sccb_handle, (const ov02c10_reginfo_t *)format->regs);
      ESP_RETURN_ON_FALSE(ret == ESP_OK, ret, TAG, "write fmt regs failed");
  
-     ret = ov02c10_set_AE_target(dev, OV02C10_AE_TARGET_DEFAULT);
-     ESP_RETURN_ON_FALSE(ret == ESP_OK, ret, TAG, "set ae target failed");
+     ret = ov02c10_set_exposure(dev, OV02C10_EXP_DEFAULT);
+     ESP_RETURN_ON_FALSE(ret == ESP_OK, ret, TAG, "set exposure failed");
      ov02c10_set_bandingfilter(dev);
  
      // stop stream default

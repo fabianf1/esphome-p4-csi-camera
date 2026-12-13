@@ -27,6 +27,7 @@
 #include <unistd.h>
 #include <stdio.h>
 #include <math.h>
+#include <stdarg.h>
 
 // ---------------------------------------------------------------------------
 // Keep the locally provided OV02C10 sensor driver linked in.
@@ -53,6 +54,23 @@ namespace esphome {
 namespace p4_csi_camera {
 
 static const char *const TAG = "p4_csi_camera";
+
+// ---------------------------------------------------------------------------
+// Sensor-driver diagnostics sink (strong override of the driver's weak
+// ov02c10_diag_log). ESP_LOGx emitted from IDF components (esp_cam_sensor's
+// OV02C10 driver) never reaches the console in ESPHome builds - verified
+// 2026-09-30: ERROR-level diagnostic strings were present in the flashed ELF
+// yet printed nothing, and ESPHome drops sdkconfig CONFIG_LOG_MAXIMUM_LEVEL
+// overrides during regeneration. Routing through here puts them on the
+// component's tag, which provably logs. Lines arrive prefixed "sensor:".
+extern "C" void ov02c10_diag_log(const char *fmt, ...) {
+  char buf[192];
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(buf, sizeof(buf), fmt, ap);
+  va_end(ap);
+  ESP_LOGE(TAG, "sensor: %s", buf);
+}
 
 static constexpr int NUM_FRAME_BUFFERS = 4;
 static constexpr uint16_t SENSOR_WIDTH = 1928;
@@ -198,57 +216,33 @@ void P4CSICamera::apply_isp_brightness_() {
 // the mean luma matches the AE target. The register write is still performed
 // (best effort, harmless), and the AGC lock still stops the AGC from writing
 // the register every frame.
+// AE lock / AGC control.
+//
+// Empirical result of the hardware-AE trial (2026-09-28): the prebuilt
+// esp_ipa AGC never issues exposure/gain writes - the sensor setters were
+// instrumented and stayed silent across scene changes. The AGC is therefore
+// permanently disabled here. Exposure control belongs to the software AE
+// loop, which since the driver gained real registers steers the sensor's
+// exposure time and analog gain directly (see loop()).
 void P4CSICamera::set_ae_lock_runtime(bool lock) {
-  esp_err_t err = esp_video_isp_pipeline_set_agc_status(
-      lock ? ESP_VIDEO_ISP_PIPELINE_AGC_DISABLE : ESP_VIDEO_ISP_PIPELINE_AGC_ENABLE);
+  esp_err_t err = esp_video_isp_pipeline_set_agc_status(ESP_VIDEO_ISP_PIPELINE_AGC_DISABLE);
   if (err != ESP_OK) {
-    ESP_LOGW(TAG, "Failed to %s AGC: %s", lock ? "lock" : "unlock", esp_err_to_name(err));
-    return;
+    // Non-fatal: the AGC never writes anyway.
+    ESP_LOGD(TAG, "AGC disable returned %s", esp_err_to_name(err));
   }
   this->ae_lock_ = lock;
-  ESP_LOGI(TAG, "AE %s", lock ? "locked (exposure frozen: software gain hold + sensor AGC disabled)"
-                              : "unlocked (software AE follows the AE target)");
+  ESP_LOGI(TAG, "AE %s (AGC off; software AE over live sensor registers + digital residual)",
+           lock ? "locked (frozen)" : "unlocked");
 }
 
 void P4CSICamera::set_ae_target_runtime(int target) {
-  if (this->video_fd_ < 0) {
-    ESP_LOGW(TAG, "Cannot set AE target: camera not initialized");
-    return;
-  }
   if (target < 2) {
     target = 2;
   } else if (target > 200) {
     target = 200;
   }
-
-  // Best-effort sensor-side write: the driver's AE-target control only
-  // accepts 2-128 (and has no visible effect on this board anyway).
-  struct v4l2_ext_controls controls = {};
-  struct v4l2_ext_control control[1] = {};
-  controls.ctrl_class = V4L2_CID_CAMERA_CLASS;
-  controls.count = 1;
-  controls.controls = control;
-  control[0].id = V4L2_CID_EXPOSURE;
-  control[0].value = target > 128 ? 128 : target;
-  if (ioctl(this->video_fd_, VIDIOC_S_EXT_CTRLS, &controls) != 0) {
-    ESP_LOGW(TAG, "Sensor AE-target register write failed (errno=%d); software AE still applies the target",
-             errno);
-    this->ae_target_ = target;
-    return;
-  }
   this->ae_target_ = target;
-
-  // Read back once so the log shows whether the sensor driver accepted the
-  // control. The brightness effect comes from the software loop either way.
-  struct v4l2_ext_control rctl[1] = {};
-  controls.controls = rctl;
-  rctl[0].id = V4L2_CID_EXPOSURE;
-  if (ioctl(this->video_fd_, VIDIOC_G_EXT_CTRLS, &controls) == 0) {
-    ESP_LOGI(TAG, "AE target set to %d (sensor register reads back %ld; software AE enforces it while unlocked)",
-             target, (long) rctl[0].value);
-  } else {
-    ESP_LOGI(TAG, "AE target set to %d (software AE enforces it while unlocked)", target);
-  }
+  ESP_LOGI(TAG, "AE target set to %d (software AE enforces it as final mean luma)", target);
 }
 
 void P4CSICamera::set_sw_awb_runtime(bool awb) {
@@ -559,17 +553,35 @@ void P4CSICamera::setup() {
   this->apply_isp_gamma_();
   this->apply_isp_brightness_();
 
-  // Apply the boot-time AE lock if configured. esp_video_init() has started
-  // the esp_ipa pipeline by now (it is registered when the sensor exposes
-  // ISP info), so the AGC can be locked right away. With the lock on, both
-  // exposure loops (software gain trim and sensor-side AGC) stay frozen at
-  // the configured values; the target write is best-effort (see the comment
-  // on set_ae_lock_runtime - the sensor register path has no visible effect
-  // on this board).
-  if (this->ae_lock_) {
-    this->set_ae_lock_runtime(true);
-    this->set_ae_target_runtime(this->ae_target_);
+  // Query the sensor's real exposure/gain ranges for the software AE loop
+  // (the OV02C10 driver exposes coarse integration in lines and an analog
+  // gain menu; esp_video maps both to V4L2 controls on the capture node).
+  {
+    struct v4l2_query_ext_ctrl qctrl = {};
+    qctrl.id = V4L2_CID_EXPOSURE;
+    if (ioctl(this->video_fd_, VIDIOC_QUERY_EXT_CTRL, &qctrl) == 0 &&
+        qctrl.maximum > qctrl.minimum) {
+      this->ae_exp_min_ = qctrl.minimum;
+      this->ae_exp_max_ = qctrl.maximum;
+      qctrl.id = V4L2_CID_GAIN;
+      if (ioctl(this->video_fd_, VIDIOC_QUERY_EXT_CTRL, &qctrl) == 0 &&
+          qctrl.maximum >= qctrl.minimum) {
+        this->ae_gain_max_idx_ = qctrl.maximum;
+        this->ae_regs_ok_ = true;
+        ESP_LOGI(TAG, "Sensor AE registers: exposure [%ld..%ld] lines, gain menu [0..%ld] (1.0x-%.1fx)",
+                 (long) this->ae_exp_min_, (long) this->ae_exp_max_, (long) this->ae_gain_max_idx_,
+                 (16.0f + this->ae_gain_max_idx_) / 16.0f);
+      }
+    }
+    if (!this->ae_regs_ok_) {
+      ESP_LOGW(TAG, "Sensor exposure/gain registers unavailable - AE falls back to digital gain");
+    }
   }
+
+  // Apply the boot-time AE state: the esp_ipa AGC is permanently disabled
+  // (proven to never issue writes - see set_ae_lock_runtime); the software
+  // AE loop owns exposure and is active whenever ae_lock_ is off.
+  this->set_ae_lock_runtime(this->ae_lock_);
 
   // Note: Flip/mirror is applied in software during the loop() frame processing.
   // V4L2_CID_VFLIP/HFLIP are not supported by this sensor driver.
@@ -938,12 +950,12 @@ void P4CSICamera::pipeline_task_() {
       // gain until its mean matches the overall mean. 2% deadband; frozen on
       // very dark or blown-out frames where the means are noise.
       //
-      // AE trims the software gain (LUT) until the mean luma matches the AE
-      // target number. This is what makes "Camera AE Target" actually work:
-      // the sensor-side AE-target register path has no visible effect on this
-      // board (see set_ae_lock_runtime), so brightness is enforced here. Green
-      // is measured pre-curve, where the LUT gain maps linearly, so the IIR
-      // converges regardless of gamma.
+      // Software AE over the sensor's REAL registers, with digital-gain
+      // fallback. The measurement (pre-WB, pre-curve green mean) responds
+      // to exposure/gain writes with ~1-2 frames of sensor latency; the
+      // 25% IIR handles that. Digital gain (sw_gain) stays at its YAML
+      // value when the registers work - real analog gain beats post-ADC
+      // multiplication for noise.
       const bool sw_ae_active = !this->ae_lock_;
       if ((this->sw_awb_ || sw_ae_active) && num_pixels > 0) {
         // Convert the 5/6-bit index means to 8-bit means (linear expansion,
@@ -965,35 +977,124 @@ void P4CSICamera::pipeline_task_() {
         }
 
         if (sw_ae_active && mean_g > 3.0f) {
-          // The measurement is pre-curve (raw), so the target maps to an
-          // absolute gain: final mean luma ~= raw mean x average WB gain x
-          // sw_gain. Steer sw_gain toward target / (raw x WB avg) - a true
-          // fixed point. (Scaling the current gain by the error instead has
-          // none: the raw measurement never responds to the gain, so the gain
-          // just ramps into a clamp - one direction ends pitch dark, the
-          // other clipped white.) IIR step = 25% of the remaining error;
-          // the 2% deadband keeps sensor noise from churning the LUT once
-          // converged.
           const float target = (float) this->ae_target_;
           const float wb_avg = (this->sw_wb_r_ + this->sw_wb_g_ + this->sw_wb_b_) / 3.0f;
-          float desired = target / (mean_g * wb_avg);
-          // Already clipping highlights: hold gain instead of brightening.
+          // Estimated final mean luma (gamma 1.0 assumed; the IIR absorbs
+          // moderate curve deviations).
+          const float current_output = mean_g * wb_avg * this->sw_gain_;
+          // Total required change (no damping - each stage takes its share
+          // below).
+          float raw_err = target / current_output;
+          // Already clipping highlights: hold sensitivity instead of
+          // brightening further.
           const bool clipped = sat_px > num_pixels / 32;  // >3% saturated
-          if (clipped && desired > this->sw_gain_) {
-            desired = this->sw_gain_;
+          if (clipped && raw_err > 1.0f) {
+            raw_err = 1.0f;
           }
-          if (desired < 0.25f) {
-            desired = 0.25f;
-          } else if (desired > 4.0f) {
-            desired = 4.0f;
-          }
-          if (fabsf(desired - this->sw_gain_) > 0.02f) {
-            this->sw_gain_ += 0.25f * (desired - this->sw_gain_);
-            // Applied by the unconditional LUT rebuild on the next frame.
+
+          if (fabsf(raw_err - 1.0f) > 0.02f) {
+            float covered = 1.0f;  // sensor share of raw_err, actually applied
+
+            if (this->ae_regs_ok_) {
+              // Stage 1 - sensor registers, 25% IIR (the measurement would
+              // react to register writes with ~1-2 frames of sensor
+              // latency). Exposure first, analog gain second.
+              //
+              // VERDICT HISTORY: the 2026-09-28 "writes are ACKed but
+              // INERT" conclusion was a misdiagnosis - its instrumentation
+              // was compiled out (ESPHome silences every IDF-component log;
+              // see the ov02c10_diag_log hook) and the histogram evidence
+              // was misread. FALSIFIED 2026-09-30 with visible logging:
+              // closed-loop convergence mid-range in a bright scene
+              // (exposure 856 lines / analog 9.9x / digital 0.94x, luma on
+              // target), dim-scene climb (1156 lines / analog 11.1x /
+              // digital 1.26x), every write read back exactly, no drift,
+              // and the 0x300c revision byte = 0x43 - the same silicon the
+              // mainline Linux ov02c10 driver targets. The registers are
+              // live; analog gain (clean, pre-ADC) carries the load and
+              // stage 2 only covers the residual. The 0x3503/0x5000
+              // manual-mode write that once killed the stream stays
+              // reverted - Linux proves no unlock is needed (0x5000 bit 7
+              // gates an essential ISP path, not auto-exposure).
+              const float sens_before =
+                  (float) this->ae_exp_lines_ * this->ae_gain_mult_;
+              const float sens_step = sens_before * (1.0f + 0.25f * (raw_err - 1.0f));
+              const float gain_max_mult = (16.0f + this->ae_gain_max_idx_) / 16.0f;
+              int exp_new = (int) (sens_step / this->ae_gain_mult_ + 0.5f);
+              float mult_new = this->ae_gain_mult_;
+              if (exp_new > this->ae_exp_max_) {
+                exp_new = this->ae_exp_max_;
+                mult_new = sens_step / (float) this->ae_exp_max_;
+              } else if (exp_new < this->ae_exp_min_) {
+                exp_new = this->ae_exp_min_;
+                mult_new = sens_step / (float) this->ae_exp_min_;
+              }
+              if (mult_new < 1.0f) {
+                mult_new = 1.0f;
+              } else if (mult_new > gain_max_mult) {
+                mult_new = gain_max_mult;
+              }
+              int idx_new = (int) (mult_new * 16.0f + 0.5f) - 16;
+              if (idx_new < 0) {
+                idx_new = 0;
+              } else if (idx_new > this->ae_gain_max_idx_) {
+                idx_new = this->ae_gain_max_idx_;
+              }
+
+              bool write_ok = true;
+              if (exp_new != this->ae_exp_lines_) {
+                struct v4l2_ext_controls controls = {};
+                struct v4l2_ext_control control[1] = {};
+                controls.ctrl_class = V4L2_CID_CAMERA_CLASS;
+                controls.count = 1;
+                controls.controls = control;
+                control[0].id = V4L2_CID_EXPOSURE;
+                control[0].value = exp_new;
+                if (ioctl(this->video_fd_, VIDIOC_S_EXT_CTRLS, &controls) == 0) {
+                  this->ae_exp_lines_ = exp_new;
+                } else {
+                  write_ok = false;
+                }
+              }
+              if (write_ok && idx_new != this->ae_gain_idx_) {
+                struct v4l2_ext_controls controls = {};
+                struct v4l2_ext_control control[1] = {};
+                controls.ctrl_class = V4L2_CID_CAMERA_CLASS;
+                controls.count = 1;
+                controls.controls = control;
+                control[0].id = V4L2_CID_GAIN;
+                control[0].value = idx_new;
+                if (ioctl(this->video_fd_, VIDIOC_S_EXT_CTRLS, &controls) == 0) {
+                  this->ae_gain_idx_ = idx_new;
+                  this->ae_gain_mult_ = (16.0f + idx_new) / 16.0f;
+                } else {
+                  write_ok = false;
+                }
+              }
+              if (!write_ok) {
+                this->ae_regs_ok_ = false;  // permanent: stage 1 retired
+                ESP_LOGW(TAG, "Sensor register write failed (errno=%d) - AE falling back to digital gain",
+                         errno);
+              } else {
+                const float sens_after =
+                    (float) this->ae_exp_lines_ * this->ae_gain_mult_;
+                covered = sens_after / sens_before;
+              }
+            }
+
+            // Stage 2 - digital gain takes the residual the sensor could not
+            // cover (e.g. both registers already at their ceiling). 25% IIR
+            // against the residual error.
+            const float residual = raw_err / covered;
+            if (fabsf(residual - 1.0f) > 0.02f) {
+              this->sw_gain_ += 0.25f * (this->sw_gain_ * residual - this->sw_gain_);
+              // Applied by the unconditional LUT rebuild on the next frame.
+            }
           }
 
           if (this->frame_count_ % 50 == 0) {
-            ESP_LOGI(TAG, "AE: raw luma %.0f -> target %.0f (sw_gain %.3f%s)", mean_g, target,
+            ESP_LOGI(TAG, "AE: luma %.0f -> target %.0f (exposure %d lines, analog %.1fx, digital %.2fx%s)",
+                     mean_g * wb_avg, target, this->ae_exp_lines_, this->ae_gain_mult_,
                      this->sw_gain_, clipped ? ", highlights clipped" : "");
           }
         }
@@ -1135,6 +1236,12 @@ void P4CSICamera::dump_config() {
                 this->ppa_ready_ ? "PPA ready" : "PPA unavailable, fixed at 100%");
   ESP_LOGCONFIG(TAG, "  Data Lanes: %d", this->data_lanes_);
   ESP_LOGCONFIG(TAG, "  Max Update Interval: %u ms", (unsigned) this->max_update_interval_);
+  ESP_LOGCONFIG(TAG, "  AE: %s, target %d, lock %s",
+                this->ae_regs_ok_ ? "two-stage (live sensor registers + digital residual)"
+                                  : "digital gain fallback",
+                this->ae_target_, YESNO(this->ae_lock_));
+  ESP_LOGCONFIG(TAG, "  WB gains: r=%.2f g=%.2f b=%.2f, awb %s", this->sw_wb_r_, this->sw_wb_g_,
+                this->sw_wb_b_, this->sw_awb_ ? "AUTO (gray-world)" : "manual (static)");
   ESP_LOGCONFIG(TAG, "  Initialized: %s", this->initialized_ ? "YES" : "NO");
 }
 

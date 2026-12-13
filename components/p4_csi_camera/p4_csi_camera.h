@@ -122,9 +122,10 @@ class P4CSICamera : public camera::Camera {
   float get_max_framerate() const {
     return this->max_update_interval_ == 0 ? 0.0f : 1000.0f / (float) this->max_update_interval_;
   }
-  // Boot-time AGC lock. Locked = exposure frozen (software gain hold + the
-  // sensor-side AGC off); unlocked = the software AE loop follows the AE
-  // target number.
+  // Boot-time AGC lock. Locked = exposure frozen (the AE loop stops
+  // adjusting); unlocked = the software AE loop follows the AE target
+  // number. The esp_ipa AGC is permanently disabled either way (proven to
+  // never issue writes - see the hardware-AE trial).
   void set_ae_lock(bool lock) { this->ae_lock_ = lock; }
 
   // Runtime setters (apply immediately via V4L2 if initialized)
@@ -216,6 +217,19 @@ class P4CSICamera : public camera::Camera {
   // enforces the AE target number by trimming the software gain. Locked:
   // exposure is frozen (software gain hold + sensor-side AGC disabled).
   bool ae_lock_{false};
+  // Two-stage software AE. Stage 1 writes the sensor's real exposure
+  // (0x3501/0x3502, lines) and analog-gain menu (0x3508) via V4L2 - but on
+  // rev1.3 silicon those writes are INERT (ACKed, image unmoved; forcing
+  // manual AEC/AGC mode kills the sensor; needs the datasheet). Stage 2
+  // (digital gain) takes the residual and is the effective actuator. The
+  // ranges below are queried from the driver at setup.
+  bool ae_regs_ok_{false};
+  int32_t ae_exp_min_{8};
+  int32_t ae_exp_max_{1156};   // VTS 1164 - 8 margin (2-lane 1080p @30fps)
+  int32_t ae_gain_max_idx_{232};  // menu index; multiplier (16 + idx)/16
+  int ae_exp_lines_{1132};     // current sensor state = init values
+  int ae_gain_idx_{112};       // 0x80 user value = 8.0x
+  float ae_gain_mult_{8.0f};
   // AE aim as mean luma of the final image (2-200; 100 is a neutral default).
   // Written to the sensor AE-target register (clamped to its 2-128 range) on
   // a best-effort basis and enforced in software while unlocked.

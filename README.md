@@ -143,12 +143,12 @@ select:
 | Panel Camera | Camera | Live MJPEG stream |
 | Camera JPEG Quality | Number (10–100) | JPEG compression quality (affects size, not latency) |
 | Camera WB Red/Green/Blue | Number (0.1–4.0) | Software WB gains; mirror the live values every ~5 s while AWB runs |
-| Camera AE Target | Number (2–200) | Desired mean brightness, enforced by the software AE loop |
+| Camera AE Target | Number (2–200) | Desired mean brightness, held by the two-stage software AE (registers + digital gain) |
 | Camera Max Framerate | Number (0.5–10 fps) | Streaming pace; applied immediately |
 | Camera Resolution Scale | Select (100/75/50/25%) | PPA hardware downscale (1920×1080 → 1440×810 / 960×540 / 480×270) |
 | Camera Vertical Flip | Switch | Flips image vertically (software, or PPA mirror while scaling) |
 | Camera Horizontal Flip | Switch | Mirrors image horizontally (software, or PPA mirror while scaling) |
-| Camera AE Lock | Switch | Freeze exposure (software gain hold + sensor-side AGC off) |
+| Camera AE Lock | Switch | Freeze exposure at current values |
 | Camera Auto White Balance | Switch | Toggle the gray-world AWB loop |
 
 All control entities have `entity_category: config` and appear under the device's configuration section.
@@ -163,7 +163,7 @@ All control entities have `entity_category: config` and appear under the device'
 | `idle_framerate` | `0.1 fps` | Frame rate when no client is viewing |
 | `jpeg_quality` | `40` | Initial JPEG quality (10–100) |
 | `vertical_flip` / `horizontal_flip` | `false` | Initial flip states |
-| `sw_gamma` / `sw_gain` / `sw_black` | `1.0` / `1.0` / `0` | Software tone curve; `sw_gain` is retuned live by the AE loop while unlocked |
+| `sw_gamma` / `sw_gain` / `sw_black` | `1.0` / `1.0` / `0` | Software tone curve; `sw_gain` is the AE loop's digital-gain stage (retuned live while unlocked) |
 | `sw_wb_r` / `sw_wb_g` / `sw_wb_b` | `1.0` | Software WB gains (warm start for AWB) |
 | `sw_awb` | `false` | Gray-world auto white balance on boot |
 | `ae_lock` | `false` | Freeze exposure on boot |
@@ -178,7 +178,7 @@ All control entities have `entity_category: config` and appear under the device'
 - **No `i2c:` for the camera bus** — `esp_video` manages its own SCCB/I2C for the sensor.
 - **Requires `engineering_sample: true`** for ESP32-P4 rev1.3 boards (most Guition panels).
 - **VFS support must stay enabled** — the video device needs `/dev/video0` filesystem access.
-- **Sensor-side AE-target register writes have no visible effect on rev1.3 boards** — brightness is enforced in software; the write is kept only as best effort (a read-back is logged).
+- **AE is two-stage with LIVE sensor registers** (proven 2026-09-30): exposure (0x3501) and analog gain (0x3508, 1.0–15.5×) carry the load — clean pre-ADC gain — and software digital gain covers only the residual the sensor ceiling cannot. The earlier "inert on this silicon" verdict (2026-09-28) was a misdiagnosis: its instrumentation was silently invisible (ESPHome compiles IDF-component logs out, and even `ESP_LOGE` never prints — driver diagnostics now route through the weak `ov02c10_diag_log()` hook into this component's logger), and the sensor turned out to be exactly the revision every public driver targets (`0x300c = 0x43`, full ID 0x560243 as in mainline Linux). Readback diagnostics (write drift, stream-time register dumps) stay in place and stay silent while healthy. Do **not** write 0x3503/0x5000 "manual mode" registers on this part — that once killed the stream, and Linux proves no unlock is needed.
 - **Latency**: device-side is ~0.3–0.5 s at 50% scale / 4–5 fps; use smaller scales and higher framerates to reduce it. The `Pipeline: proc=...ms enc=...ms` log line (every 50 frames) shows the per-frame budget.
 
 ## Architecture
@@ -198,9 +198,10 @@ loopTask (core 1): LVGL, API, and image publishing
 The heavy per-frame work runs in a dedicated FreeRTOS task pinned to core 0 so it
 never stalls LVGL or the network stack on the main task. Images are published back
 on the main task (where the API readers live) through a POD queue with slot leases,
-so a slow client can never cause a torn frame. The sensor's internal AE-target
-register path is written best-effort but has no effect on rev1.3 silicon — exposure
-is enforced in software instead.
+so a slow client can never cause a torn frame. The sensor's exposure/gain registers
+are written first and are live (closed-loop proven 2026-09-30); software digital
+gain only covers the residual the sensor's ceiling cannot, so the picture keeps
+clean pre-ADC gain as far as the hardware allows.
 
 ## Changes since the upstream version
 
@@ -211,8 +212,9 @@ Upstream base: [sullb/esphome-p4-csi-camera](https://github.com/sullb/esphome-p4
 - "Camera Auto White Balance" switch; WB number entities mirror the live gains to HA every ~5 s.
 
 **Auto exposure**
-- The sensor-side AE-target register path (old-gen OV AE-band registers) has **no visible effect** on rev1.3 boards, and the prebuilt `esp_ipa` AGC has no runtime aim control — so the AE Target number is now enforced in software: the pipeline steers the tone-map gain to `target / (raw luma × WB avg)` with a highlight-clip hold.
-- Target range widened to 2–200 (default 100); "Camera AE Lock" freezes exposure (software gain hold + AGC disable); `ae_lock:`/`ae_target` boot config; clear log warnings when the target is written while unlocked.
+- The sensor-side AE-target register path (old-gen OV AE-band registers) is dead on rev1.3 boards, the prebuilt `esp_ipa` AGC provably never issues writes (instrumented sensor setters stayed silent across scene changes), and the sensor's real exposure/gain registers accept writes without affecting the image — so the AE Target number is enforced by a two-stage software loop: sensor registers first (dormant until a future finding), then digital gain on the residual, with a highlight-clip hold. Verified: register writes reach the sensor end-to-end (boot prints the queried ranges; the loop drove them to their ceilings), the image simply doesn't follow.
+- Cross-check against the mainline Linux `ov02c10` driver (2026-09-30): identical exposure/gain encodings (0x3501 lines; 0x3508 = multiplier × 256), Linux never writes 0x3503 nor touches bit 7 of `0x5000 = 0xfd` (it gates an essential ISP path — clearing it killed our stream), and the part reports ID 0x560243 exactly as Linux expects. With driver logs finally visible (weak `ov02c10_diag_log()` hook — IDF-component `ESP_LOGx` never reaches the ESPHome console at any level), the 2026-09-28 "inert registers" verdict was falsified: closed-loop convergence mid-range (856 lines / 9.9× analog / 0.94× digital), dim-scene climb (1156 lines / 11.1× analog / 1.26× digital), every write read back clean, no drift. Two-stage AE = live registers first, digital residual second.
+- Target range widened to 2–200 (default 100); "Camera AE Lock" freezes exposure; the AGC is permanently disabled at boot; `dump_config` prints the effective AE/WB configuration so boot logs are self-attributing. The periodic `AE:` line reports exposure lines, analog and digital gain.
 
 **Processing pipeline**
 - Dedicated `cam_pipeline` FreeRTOS task on core 0 (priority 2): dequeue → scale → WB/tone → flips → JPEG encode. loopTask (core 1) stays free for LVGL/API — the display no longer stutters while streaming.
@@ -287,6 +289,7 @@ MIT — Use freely, attribution appreciated. The vendored IDF components under `
 Please do! Key areas that need attention:
 
 1. Error recovery: sensor disconnect/reconnect handling (currently a hang needs a reboot)
-2. Touchscreen sharing the sensor's SCCB pins (I2C GPIO7/8) — untested
-3. Runtime-switchable `scale` without reboot is done; runtime sensor-format changes (native smaller modes) are not
-4. Validate `esp_ipa` tuning for OV02C10 beyond the shipped default JSON
+2. Low-light exposure headroom: the sensor's AE registers are live, so the Linux-driver levers become real options — VTS extension (0x380e/f) trades framerate for up to ~4× longer exposure (the mainline driver exposes this as VBLANK, max 0xffff), and sensor-side digital gain (0x350a, 24-bit ×65536, up to ~16×) could serve as a third stage beyond the analog ceiling. 0x3503/0x5000 writes in the classic OV layout kill the sensor and must never be retried
+3. Touchscreen sharing the sensor's SCCB pins (I2C GPIO7/8) — untested
+4. Runtime sensor-format changes (native smaller modes) are not implemented
+5. Validate `esp_ipa` tuning for OV02C10 beyond the shipped default JSON
